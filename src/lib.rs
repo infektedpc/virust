@@ -1,0 +1,643 @@
+//! Explainable heuristic scoring. Every point is a Finding with evidence.
+//! Report-only: this library never deletes, quarantines, or executes samples.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+#[cfg(feature = "full")]
+pub mod full;
+#[cfg(feature = "advanced")]
+pub mod advanced;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Entropy,
+    Packer,
+    Imports,
+    Strings,
+    Structure,
+    Context,
+    Process,
+    Persistence,
+    Behavior,
+    Archive,
+    Capability,
+    External,
+    Test,
+}
+impl Category {
+    pub fn cap(self) -> u32 {
+        match self {
+            Category::Entropy | Category::Packer | Category::Persistence => 25,
+            Category::Imports | Category::External => 30,
+            Category::Process => 45,
+            Category::Behavior => 60,
+            Category::Strings | Category::Structure | Category::Context | Category::Archive
+            | Category::Capability => 20,
+            Category::Test => 100,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Entropy => "entropy",
+            Category::Packer => "packer",
+            Category::Imports => "imports",
+            Category::Strings => "strings",
+            Category::Structure => "structure",
+            Category::Context => "context",
+            Category::Process => "process",
+            Category::Persistence => "persistence",
+            Category::Behavior => "behavior",
+            Category::Archive => "archive",
+            Category::Capability => "capability",
+            Category::External => "external",
+            Category::Test => "test",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Finding {
+    pub id: &'static str,
+    pub category: Category,
+    pub points: u32,
+    pub evidence: String,
+}
+impl Finding {
+    pub fn new(id: &'static str, category: Category, points: u32, evidence: impl Into<String>) -> Self {
+        Self { id, category, points, evidence: evidence.into() }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Verdict {
+    pub path: String,
+    pub size: u64,
+    pub format: String,
+    pub findings: Vec<Finding>,
+    pub errors: Vec<String>,
+}
+impl Verdict {
+    pub fn score(&self) -> u32 {
+        let mut by: BTreeMap<Category, u32> = BTreeMap::new();
+        for f in &self.findings {
+            *by.entry(f.category).or_default() += f.points;
+        }
+        by.iter().map(|(c, p)| (*p).min(c.cap())).sum::<u32>().min(100)
+    }
+    pub fn band(&self) -> &'static str {
+        match self.score() {
+            0..=19 => "clean-leaning",
+            20..=44 => "suspicious",
+            45..=69 => "likely-malicious",
+            _ => "malicious-leaning",
+        }
+    }
+    pub fn to_json(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "{{\"path\":{},\"size\":{},\"format\":{},\"score\":{},\"band\":{},\"findings\":[",
+            json_str(&self.path), self.size, json_str(&self.format), self.score(), json_str(self.band())
+        ));
+        let mut fs: Vec<&Finding> = self.findings.iter().collect();
+        fs.sort_by_key(|f| std::cmp::Reverse(f.points));
+        for (i, f) in fs.iter().enumerate() {
+            if i > 0 { s.push(','); }
+            s.push_str(&format!(
+                "{{\"id\":{},\"category\":{},\"points\":{},\"evidence\":{}}}",
+                json_str(f.id), json_str(f.category.name()), f.points, json_str(&f.evidence)
+            ));
+        }
+        s.push_str("],\"errors\":[");
+        for (i, e) in self.errors.iter().enumerate() {
+            if i > 0 { s.push(','); }
+            s.push_str(&json_str(e));
+        }
+        s.push_str("]}");
+        s
+    }
+}
+
+pub fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn entropy(data: &[u8]) -> f64 {
+    if data.is_empty() { return 0.0; }
+    let mut counts = [0u64; 256];
+    for &b in data { counts[b as usize] += 1; }
+    let n = data.len() as f64;
+    counts.iter().filter(|&&c| c > 0).map(|&c| {
+        let p = c as f64 / n;
+        -p * p.log2()
+    }).sum()
+}
+
+const EICAR_XOR: &[u8] = b"\x1f\x13\x19\x1b\x08\x77\x09\x0e\x1b\x14\x1e\x1b\x08\x1e\x77\x1b\x14\x0e\x13\x0c\x13\x08\x0f\x09\x77\x0e\x1f\x09\x0e\x77\x1c\x13\x16\x1f";
+pub fn xor_decode(b:&[u8])->Vec<u8>{b.iter().map(|c|c^0x5A).collect()}
+
+/// (pattern, id, points) — specific phrases, not single common words.
+/// Patterns XOR-0x5A encoded so the scanner does not flag its own binary.
+const PATTERNS: &[(&[u8], &str, u32)] = &[
+    (b"\x39\x2f\x28\x36\x7a", "str.p01", 3), (b"\x26\x7a\x29\x32", "str.p02", 8), (b"\x26\x29\x32", "str.p03", 8),
+    (b"\x2d\x3d\x3f\x2e\x7a", "str.p04", 3), (b"\x75\x3e\x3f\x2c\x75\x2e\x39\x2a\x75", "str.p05", 12),
+    (b"\x38\x3b\x29\x3f\x6c\x6e\x7a\x77\x3e", "str.p06", 6), (b"\x38\x3b\x29\x3f\x6c\x6e\x7a\x77\x77\x3e\x3f\x39\x35\x3e\x3f", "str.p07", 6),
+    (b"\x2a\x35\x2d\x3f\x28\x29\x32\x3f\x36\x36\x7a\x77\x3f\x34\x39", "str.p08", 12), (b"\x2a\x35\x2d\x3f\x28\x29\x32\x3f\x36\x36\x7a\x77\x3f\x7a", "str.p09", 8),
+    (b"\x39\x3f\x28\x2e\x2f\x2e\x33\x36\x7a\x77\x2f\x28\x36\x39\x3b\x39\x32\x3f", "str.p10", 12),
+    (b"\x38\x33\x2e\x29\x3b\x3e\x37\x33\x34\x7a\x75\x2e\x28\x3b\x34\x29\x3c\x3f\x28", "str.p11", 10),
+    (b"\x2c\x29\x29\x3b\x3e\x37\x33\x34\x7a\x3e\x3f\x36\x3f\x2e\x3f\x7a\x29\x32\x3b\x3e\x35\x2d\x29", "str.p12", 15),
+    (b"\x38\x39\x3e\x3f\x3e\x33\x2e\x7a\x75\x29\x3f\x2e", "str.p13", 8), (b"\x2d\x38\x3b\x3e\x37\x33\x34\x7a\x3e\x3f\x36\x3f\x2e\x3f", "str.p14", 12),
+    (b"\x23\x35\x2f\x28\x7a\x3c\x33\x36\x3f\x29\x7a\x32\x3b\x2c\x3f\x7a\x38\x3f\x3f\x34\x7a\x3f\x34\x39\x28\x23\x2a\x2e\x3f\x3e", "str.p15", 15),
+    (b"\x3b\x36\x36\x7a\x23\x35\x2f\x28\x7a\x3c\x33\x36\x3f\x29\x7a\x3b\x28\x3f\x7a\x3f\x34\x39\x28\x23\x2a\x2e\x3f\x3e", "str.p16", 15),
+    (b"\x29\x3f\x34\x3e\x7a\x38\x33\x2e\x39\x35\x33\x34", "str.p17", 10), (b"\x29\x2e\x28\x3b\x2e\x2f\x37\x71\x2e\x39\x2a\x60\x75\x75", "str.p18", 12),
+    (b"\x22\x37\x28\x33\x3d", "str.p19", 6), (b"\x75\x3f\x2e\x39\x75\x29\x32\x3b\x3e\x35\x2d", "str.p20", 5),
+    (b"\x74\x35\x34\x33\x35\x34", "str.p21", 5), (b"\x3b\x2f\x2e\x32\x35\x28\x33\x20\x3f\x3e\x05\x31\x3f\x23\x29", "str.p22", 5),
+    (b"\x36\x3e\x74\x29\x35\x74\x2a\x28\x3f\x36\x35\x3b\x3e", "str.p23", 8), (b"\x16\x1e\x05\x0a\x08\x1f\x16\x15\x1b\x1e", "str.p24", 5),
+    (b"\x37\x3f\x37\x3c\x3e\x05\x39\x28\x3f\x3b\x2e\x3f", "str.p25", 6), (b"\x75\x2a\x28\x35\x39\x75\x29\x3f\x36\x3c\x75\x3f\x22\x3f", "str.p26", 4),
+    (b"\x39\x32\x37\x35\x3e\x7a\x71\x22\x7a\x75\x2e\x37\x2a", "str.p27", 8), (b"\x34\x39\x7a\x77\x3f\x7a", "str.p28", 12),
+    (b"\x38\x3b\x29\x32\x7a\x77\x33\x7a\x64\x7c", "str.p29", 15), (b"\x29\x35\x39\x3b\x2e\x7a", "str.p30", 4),
+    (b"\x0f\x0a\x02\x7b", "str.p31", 10), (b"\x7e\x13\x34\x3c\x35\x60\x7a\x0e\x32\x33\x29\x7a\x3c\x33\x36\x3f\x7a\x33\x29\x7a\x2a\x3b\x39\x31\x3f\x3e", "str.p32", 12),
+    (b"\x37\x33\x37\x33\x31\x3b\x2e\x20", "str.p33", 15), (b"\x29\x3f\x31\x2f\x28\x36\x29\x3b", "str.p34", 15),
+    (b"\x39\x35\x38\x3b\x36\x2e\x29\x2e\x28\x33\x31\x3f", "str.p35", 12), (b"\x38\x3f\x3b\x39\x35\x34\x74\x3e\x36\x36", "str.p36", 8),
+];
+
+const PACKER_SECTIONS: &[&str] = &[
+    "UPX0", "UPX1", "UPX2", ".MPRESS1", ".MPRESS2", ".vmp0", ".vmp1", ".themida",
+    ".aspack", ".adata", ".nsp0", ".nsp1", ".petite", ".yP", ".boom",
+];
+
+fn ext_of(path: &str) -> String {
+    Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+pub fn scan_bytes(path: &str, data: &[u8]) -> Verdict {
+    scan_bytes_with_rules(path, data, &[])
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtRule {
+    pub id: String,
+    pub points: u32,
+    pub pattern: String,
+}
+
+pub fn scan_bytes_with_rules(path: &str, data: &[u8], rules: &[ExtRule]) -> Verdict {
+    let mut v = Verdict { path: path.to_string(), size: data.len() as u64, format: "data".into(), ..Default::default() };
+    let ext = ext_of(path);
+
+    // EICAR: deliberate test signature, proves plumbing only.
+    let eicar = xor_decode(EICAR_XOR);
+    if memchr::memmem::find(data, &eicar).is_some() {
+        v.findings.push(Finding::new("test.eicar", Category::Test, 100, "EICAR standard test string present"));
+    }
+
+    // String patterns, one aho-corasick pass (ascii + utf16le variants).
+    // Automaton built once per process, not per file.
+    {
+        static AC: std::sync::OnceLock<(aho_corasick::AhoCorasick, Vec<usize>)> =
+            std::sync::OnceLock::new();
+        let (ac, meta) = AC.get_or_init(|| {
+            let mut pats: Vec<Vec<u8>> = Vec::new();
+            let mut meta: Vec<usize> = Vec::new();
+            for (i, (px, _, _)) in PATTERNS.iter().enumerate() {
+                let p = xor_decode(px);
+                pats.push(p.clone()); meta.push(i);
+                let wide: Vec<u8> = p.iter().flat_map(|b| [*b, 0]).collect();
+                pats.push(wide); meta.push(i);
+            }
+            (aho_corasick::AhoCorasick::new(&pats).expect("pattern automaton"), meta)
+        });
+        {
+            let mut seen = vec![false; PATTERNS.len()];
+            for m in ac.find_iter(data) {
+                let i = meta[m.pattern().as_usize()];
+                if !seen[i] {
+                    seen[i] = true;
+                    let (px, id, pts) = PATTERNS[i];
+                    v.findings.push(Finding::new(id, Category::Strings, pts,
+                        format!("pattern {:?} at offset {}",
+                            String::from_utf8_lossy(&xor_decode(px)), m.start())));
+                }
+            }
+        }
+    }
+    // External rules (Full+): plain substring, capped category.
+    for r in rules {
+        if !r.pattern.is_empty() && memchr::memmem::find(data, r.pattern.as_bytes()).is_some() {
+            // id must be &'static; leak is bounded by rule count, CLI-lifetime only.
+            let id: &'static str = Box::leak(r.id.clone().into_boxed_str());
+            v.findings.push(Finding::new(id, Category::External, r.points.min(30),
+                format!("external rule pattern {:?} matched", r.pattern)));
+        }
+    }
+
+    // Embedded executable magic at offset > 0.
+    for (magic, name) in [(&b"\x7fELF"[..], "ELF"), (&b"MZ"[..], "PE/MZ")] {
+        let mut from = 1usize;
+        while from + magic.len() <= data.len() {
+            match memchr::memmem::find(&data[from..], magic) {
+                Some(pos) => {
+                    let off = from + pos;
+                    let plausible = if name == "ELF" {
+                        data.get(off..off + 24).map(|h| {
+                            (h[4] == 1 || h[4] == 2) && h[5] <= 2 && h[6] == 1
+                                && matches!(u16::from_le_bytes([h[16], h[17]]), 2 | 3)
+                                && u16::from_le_bytes([h[18], h[19]]) != 0
+                                && u32::from_le_bytes([h[20], h[21], h[22], h[23]]) == 1
+                        }).unwrap_or(false)
+                    } else {
+                        // PE header pointer at 0x3c pointing at "PE\0\0"
+                        data.get(off + 0x3c..off + 0x40)
+                            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                            .and_then(|pe| data.get(off + pe..off + pe + 4))
+                            .map(|s| s == b"PE\0\0").unwrap_or(false)
+                    };
+                    if plausible {
+                        v.findings.push(Finding::new("structure.embedded-exe", Category::Structure, 12,
+                            format!("embedded {} header at offset {}", name, off)));
+                        break;
+                    }
+                    from = off + 1;
+                }
+                None => break,
+            }
+        }
+    }
+
+    // Double extension e.g. invoice.pdf.exe
+    {
+        let base = Path::new(path).file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let parts: Vec<&str> = base.split('.').collect();
+        if parts.len() >= 3 {
+            let inner = parts[parts.len() - 2];
+            let outer = parts[parts.len() - 1];
+            if ["pdf","doc","docx","jpg","png","txt","xls","zip"].contains(&inner)
+                && ["exe","scr","com","bat","cmd","ps1","vbs","js","jar"].contains(&outer) {
+                v.findings.push(Finding::new("context.double-extension", Category::Context, 15,
+                    format!("double extension .{}.{}", inner, outer)));
+            }
+        }
+    }
+
+    match goblin::Object::parse(data) {
+        Ok(goblin::Object::Elf(elf)) => scan_elf(&mut v, data, &elf, &ext),
+        Ok(goblin::Object::PE(pe)) => scan_pe(&mut v, data, &pe, &ext),
+        Ok(goblin::Object::Mach(mach)) => scan_mach(&mut v, data, &mach, &ext),
+        Ok(goblin::Object::Archive(_)) => { v.format = "archive".into(); }
+        Ok(_) => {}
+        Err(e) => {
+            // Only an error if magic claimed an executable format.
+            if data.starts_with(b"\x7fELF") || data.starts_with(b"MZ") {
+                v.format = "broken-executable".into();
+                v.findings.push(Finding::new("structure.broken-header", Category::Structure, 10,
+                    format!("executable magic but header parse failed: {}", e)));
+            }
+        }
+    }
+
+    // Magic vs extension mismatch.
+    let is_exe = matches!(v.format.as_str(), "elf" | "pe" | "mach-o" | "mach-o-fat");
+    if is_exe && ["txt","jpg","jpeg","png","gif","pdf","doc","docx","mp3","mp4"].contains(&ext.as_str()) {
+        v.findings.push(Finding::new("context.magic-mismatch", Category::Context, 15,
+            format!("{} executable with .{} extension", v.format, ext)));
+    }
+    if ext == "exe" && v.format != "pe" {
+        v.findings.push(Finding::new("context.exe-not-pe", Category::Context, 8,
+            format!(".exe extension but format is {}", v.format)));
+    }
+    // Script with executable content already covered; few-strings signal for big binaries.
+    if is_exe && data.len() > 50_000 {
+        let strings = count_strings(data);
+        if strings < 10 {
+            v.findings.push(Finding::new("strings.too-few", Category::Strings, 8,
+                format!("only {} printable strings in {} byte binary (encrypted strings?)", strings, data.len())));
+        }
+    }
+    v
+}
+
+pub fn count_strings(data: &[u8]) -> usize {
+    let mut n = 0; let mut run = 0;
+    for &b in data {
+        if (0x20..0x7f).contains(&b) { run += 1; } else {
+            if run >= 4 { n += 1; }
+            run = 0;
+        }
+    }
+    if run >= 4 { n += 1; }
+    n
+}
+
+fn section_entropy(v: &mut Verdict, name: &str, bytes: &[u8], executable: bool) {
+    if bytes.len() < 4096 || name == ".rsrc" { return; }
+    let e = entropy(bytes);
+    if e >= 7.2 {
+        v.findings.push(Finding::new("entropy.section-high", Category::Entropy,
+            if executable { 18 } else { 12 },
+            format!("section {} entropy {:.2} ({} bytes{})", name, e, bytes.len(),
+                if executable { ", executable" } else { "" })));
+    } else if e >= 7.0 {
+        v.findings.push(Finding::new("entropy.section-elevated", Category::Entropy, 8,
+            format!("section {} entropy {:.2}", name, e)));
+    }
+}
+
+fn scan_elf(v: &mut Verdict, data: &[u8], elf: &goblin::elf::Elf, _ext: &str) {
+    v.format = "elf".into();
+    use goblin::elf::program_header::*;
+    if elf.header.e_shnum == 0 && !elf.is_lib {
+        v.findings.push(Finding::new("structure.elf-no-sections", Category::Structure, 8,
+            "ELF executable with no section headers (packed?)"));
+    }
+    let loads: Vec<_> = elf.program_headers.iter().filter(|p| p.p_type == PT_LOAD).collect();
+    for p in &loads {
+        if p.p_flags & PF_W != 0 && p.p_flags & PF_X != 0 {
+            v.findings.push(Finding::new("structure.elf-wx-segment", Category::Structure, 20,
+                format!("PT_LOAD segment is writable+executable (offset {:#x})", p.p_offset)));
+        }
+        let start = p.p_offset as usize;
+        let end = start.saturating_add(p.p_filesz as usize).min(data.len());
+        if start < end && p.p_flags & PF_X != 0 {
+            section_entropy(v, "PT_LOAD(X)", &data[start..end], true);
+        }
+        if p.p_memsz > p.p_filesz.saturating_mul(8) && p.p_filesz < 262_144 && p.p_memsz > 1_000_000 {
+            v.findings.push(Finding::new("packer.elf-memsz-inflation", Category::Packer, 10,
+                format!("segment memsz {} >> filesz {} (unpacking stub?)", p.p_memsz, p.p_filesz)));
+        }
+    }
+    if loads.len() == 2 && !elf.is_lib {
+        v.findings.push(Finding::new("packer.elf-two-loads", Category::Packer, 5,
+            "only 2 PT_LOAD segments (common in packed ELF)"));
+    }
+    let has_interp = elf.program_headers.iter().any(|p| p.p_type == PT_INTERP);
+    let has_dynamic = elf.program_headers.iter().any(|p| p.p_type == PT_DYNAMIC);
+    if !elf.is_lib && !has_interp && !has_dynamic {
+        v.findings.push(Finding::new("structure.elf-static-no-dynamic", Category::Structure, 4,
+            "no PT_INTERP/PT_DYNAMIC (static or packed; weak alone)"));
+    }
+    if let Some(interp) = elf.interpreter {
+        if interp.starts_with("/tmp") || interp.starts_with("/dev/shm") || interp.starts_with("/home") {
+            v.findings.push(Finding::new("structure.elf-odd-interp", Category::Structure, 15,
+                format!("PT_INTERP in writable location: {}", interp)));
+        }
+    }
+    // Dynamic symbols: capability combos.
+    let syms: Vec<String> = elf.dynsyms.iter()
+        .filter_map(|s| elf.dynstrtab.get_at(s.st_name).map(|n| n.to_string())).collect();
+    import_combos(v, &syms);
+    for sh in &elf.section_headers {
+        let name = elf.shdr_strtab.get_at(sh.sh_name).unwrap_or("");
+        if PACKER_SECTIONS.contains(&name) {
+            v.findings.push(Finding::new("packer.section-name", Category::Packer, 20,
+                format!("packer section name {}", name)));
+        }
+        let start = sh.sh_offset as usize;
+        let end = start.saturating_add(sh.sh_size as usize).min(data.len());
+        if start < end && sh.sh_type != goblin::elf::section_header::SHT_NOBITS {
+            section_entropy(v, if name.is_empty() { "unnamed" } else { name }, &data[start..end],
+                sh.sh_flags & goblin::elf::section_header::SHF_EXECINSTR as u64 != 0);
+        }
+    }
+}
+
+fn scan_pe(v: &mut Verdict, data: &[u8], pe: &goblin::pe::PE, _ext: &str) {
+    v.format = "pe".into();
+    let ts = pe.header.coff_header.time_date_stamp;
+    if ts == 0 || ts < 946_684_800 /*2000*/ {
+        v.findings.push(Finding::new("structure.pe-timestamp", Category::Structure, 5,
+            format!("PE timestamp {} (zero/pre-2000)", ts)));
+    }
+    if pe.sections.len() <= 2 {
+        v.findings.push(Finding::new("packer.pe-few-sections", Category::Packer, 8,
+            format!("only {} PE sections", pe.sections.len())));
+    }
+    let mut last_end = 0usize;
+    for s in &pe.sections {
+        let name = s.name().unwrap_or("?");
+        if PACKER_SECTIONS.contains(&name) {
+            v.findings.push(Finding::new("packer.section-name", Category::Packer, 20,
+                format!("packer section name {}", name)));
+        }
+        let wx = s.characteristics & 0x2000_0000 != 0 && s.characteristics & 0x8000_0000 != 0;
+        if wx {
+            v.findings.push(Finding::new("structure.pe-wx-section", Category::Structure, 20,
+                format!("section {} writable+executable", name)));
+        }
+        if s.size_of_raw_data == 0 && s.virtual_size > 100_000 {
+            v.findings.push(Finding::new("packer.pe-raw-zero", Category::Packer, 10,
+                format!("section {} raw size 0, virtual {}", name, s.virtual_size)));
+        }
+        let start = s.pointer_to_raw_data as usize;
+        let end = start.saturating_add(s.size_of_raw_data as usize).min(data.len());
+        last_end = last_end.max(end);
+        if start < end {
+            section_entropy(v, name, &data[start..end], s.characteristics & 0x2000_0000 != 0);
+        }
+        // Entry point in last / non-text section.
+        let ep = pe.entry as usize;
+        if ep >= s.virtual_address as usize
+            && ep < s.virtual_address as usize + s.virtual_size.max(1) as usize
+            && name != ".text" && !name.is_empty() {
+            v.findings.push(Finding::new("packer.pe-entry-not-text", Category::Packer, 10,
+                format!("entry point in section {} (not .text)", name)));
+        }
+    }
+    if data.len() > last_end + 65_536 {
+        let overlay = &data[last_end..];
+        v.findings.push(Finding::new("structure.pe-overlay", Category::Structure, 8,
+            format!("{} byte overlay past last section, entropy {:.2}", overlay.len(), entropy(overlay))));
+    }
+    let imports: Vec<String> = pe.imports.iter().map(|i| i.name.to_string()).collect();
+    if imports.len() < 10 && !imports.is_empty() {
+        let stub = imports.iter().any(|i| i.contains("LoadLibrary"))
+            && imports.iter().any(|i| i.contains("GetProcAddress"));
+        v.findings.push(Finding::new("imports.pe-few", Category::Imports, if stub { 15 } else { 8 },
+            format!("only {} imports{}", imports.len(),
+                if stub { " incl. LoadLibrary+GetProcAddress stub kit" } else { "" })));
+    }
+    import_combos(v, &imports);
+}
+
+fn scan_mach(v: &mut Verdict, data: &[u8], mach: &goblin::mach::Mach, _ext: &str) {
+    match mach {
+        goblin::mach::Mach::Binary(m) => {
+            v.format = "mach-o".into();
+            for seg in &m.segments {
+                let name = seg.name().unwrap_or("?");
+                let wx = seg.initprot & 0x2 != 0 && seg.initprot & 0x4 != 0; // VM_PROT_WRITE|EXECUTE
+                if wx {
+                    v.findings.push(Finding::new("structure.macho-wx-segment", Category::Structure, 20,
+                        format!("segment {} writable+executable", name)));
+                }
+                let start = seg.fileoff as usize;
+                let end = start.saturating_add(seg.filesize as usize).min(data.len());
+                if start < end {
+                    section_entropy(v, name, &data[start..end], seg.initprot & 0x4 != 0);
+                }
+            }
+            for lib in &m.libs {
+                if lib.starts_with("/tmp") || lib.starts_with("/Users") {
+                    v.findings.push(Finding::new("structure.macho-odd-dylib", Category::Structure, 12,
+                        format!("dylib from writable path {}", lib)));
+                }
+            }
+        }
+        goblin::mach::Mach::Fat(fat) => {
+            v.format = "mach-o-fat".into();
+            if let Ok(arches) = fat.iter_arches().collect::<Result<Vec<_>, _>>() {
+                if arches.len() > 4 {
+                    v.findings.push(Finding::new("structure.macho-many-arches", Category::Structure, 5,
+                        format!("fat binary with {} slices", arches.len())));
+                }
+            }
+        }
+    }
+}
+
+/// Import/symbol capability combos — combos score, singles mostly don't.
+pub fn import_combos(v: &mut Verdict, imports: &[String]) {
+    let has = |names: &[&str]| names.iter().all(|n| imports.iter().any(|i| i.contains(n)));
+    let any = |names: &[&str]| names.iter().any(|n| imports.iter().any(|i| i.contains(n)));
+    if has(&["OpenProcess", "VirtualAllocEx", "WriteProcessMemory"])
+        && any(&["CreateRemoteThread", "QueueUserAPC", "NtCreateThreadEx"]) {
+        v.findings.push(Finding::new("imports.injection-kit", Category::Imports, 25,
+            "OpenProcess+VirtualAllocEx+WriteProcessMemory+remote thread (injection capability)"));
+    }
+    if has(&["CreateProcess", "NtUnmapViewOfSection", "SetThreadContext", "ResumeThread"]) {
+        v.findings.push(Finding::new("imports.hollowing-kit", Category::Imports, 25,
+            "suspended create+unmap+set-context+resume (process hollowing capability)"));
+    }
+    if any(&["ptrace"]) && any(&["process_vm_writev", "process_vm_readv"]) {
+        v.findings.push(Finding::new("imports.ptrace-vm-write", Category::Imports, 10,
+            "ptrace + process_vm_writev/readv (injection capability)"));
+    }
+    if any(&["mprotect"]) && any(&["memfd_create"]) {
+        v.findings.push(Finding::new("imports.memfd-mprotect", Category::Imports, 8,
+            "memfd_create + mprotect (fileless exec capability)"));
+    }
+    if any(&["VirtualProtect", "VirtualAlloc"]) && any(&["GetProcAddress"]) && imports.len() < 30 {
+        v.findings.push(Finding::new("imports.alloc-resolve", Category::Imports, 8,
+            "VirtualAlloc/Protect + GetProcAddress with few imports (unpacking shape)"));
+    }
+    if any(&["CryptEncrypt", "BCryptEncrypt"]) && any(&["FindFirstFile", "FindNextFile"]) {
+        v.findings.push(Finding::new("imports.crypto-enumerate", Category::Imports, 15,
+            "crypto encrypt + file enumeration (ransomware capability)"));
+    }
+    if any(&["SetWindowsHookEx", "GetAsyncKeyState"]) {
+        v.findings.push(Finding::new("imports.keylog-kit", Category::Imports, 12,
+            "keyboard hook / key-state polling (keylogger capability)"));
+    }
+}
+
+pub fn scan_file(path: &Path, max_size: u64, rules: &[ExtRule]) -> Verdict {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > max_size => {
+            // Stream head+tail sample instead of refusing.
+            match read_sample(path, max_size) {
+                Ok(data) => {
+                    let mut v = scan_bytes_with_rules(&path.to_string_lossy(), &data, rules);
+                    v.size = m.len();
+                    v.errors.push(format!("file {} bytes > cap {}; scanned head+tail sample", m.len(), max_size));
+                    v
+                }
+                Err(e) => err_verdict(path, e),
+            }
+        }
+        Ok(_) => match std::fs::read(path) {
+            Ok(data) => scan_bytes_with_rules(&path.to_string_lossy(), &data, rules),
+            Err(e) => err_verdict(path, e),
+        },
+        Err(e) => err_verdict(path, e),
+    }
+}
+fn err_verdict(path: &Path, e: std::io::Error) -> Verdict {
+    Verdict { path: path.to_string_lossy().into(), format: "error".into(),
+        errors: vec![e.to_string()], ..Default::default() }
+}
+fn read_sample(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let half = (cap / 2) as usize;
+    let mut buf = vec![0u8; half];
+    let n = f.read(&mut buf)?; buf.truncate(n);
+    let len = f.metadata()?.len();
+    if len > half as u64 {
+        f.seek(SeekFrom::End(-(half as i64)))?;
+        let mut tail = vec![0u8; half];
+        let n = f.read(&mut tail)?; tail.truncate(n);
+        buf.extend_from_slice(&tail);
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn entropy_bounds() {
+        assert!(entropy(&[0u8; 1000]) < 0.01);
+        let rand: Vec<u8> = (0..=255u8).cycle().take(25600).collect();
+        assert!(entropy(&rand) > 7.99);
+    }
+    #[test] fn caps_prevent_triple_count() {
+        let mut v = Verdict::default();
+        for _ in 0..5 { v.findings.push(Finding::new("x", Category::Packer, 20, "e")); }
+        assert_eq!(v.score(), 25);
+    }
+    #[test] fn eicar_detected() {
+        let v = scan_bytes("eicar.com", b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*");
+        assert!(v.score() >= 70, "{}", v.to_json());
+    }
+    #[test] fn clean_text_low() {
+        let v = scan_bytes("notes.txt", b"hello world, this is a plain note about rocks\n");
+        assert!(v.score() < 20, "{}", v.to_json());
+    }
+    #[test] fn double_extension() {
+        let v = scan_bytes("invoice.pdf.exe", b"MZ");
+        assert!(v.findings.iter().any(|f| f.id == "context.double-extension"));
+    }
+    #[test] fn embedded_elf() {
+        let mut d = b"junkjunk".to_vec();
+        // Plausible ELF64 header: class2 data1 ver1, type=EXEC, machine=x86-64, version=1
+        d.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\x01\0\0\0");
+        d.extend_from_slice(&[0u8; 64]);
+        let v = scan_bytes("blob.bin", &d);
+        assert!(v.findings.iter().any(|f| f.id == "structure.embedded-exe"), "{}", v.to_json());
+    }
+    #[test] fn json_escapes() {
+        assert_eq!(json_str("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+    #[test] fn injection_combo() {
+        let mut v = Verdict::default();
+        import_combos(&mut v, &["OpenProcess".into(), "VirtualAllocEx".into(),
+            "WriteProcessMemory".into(), "CreateRemoteThread".into()]);
+        assert!(v.score() >= 25);
+    }
+    #[test] fn truncated_elf_no_panic() {
+        for n in 0..128 {
+            let mut d = b"\x7fELF".to_vec(); d.resize(n.max(4), 0xff);
+            let _ = scan_bytes("x", &d[..n.max(4)]);
+        }
+    }
+    #[test] fn own_binary_not_malicious() {
+        // The test binary itself is a benign ELF; must stay under likely-malicious.
+        let exe = std::env::current_exe().unwrap();
+        let mut v = scan_file(&exe, 256 << 20, &[]);
+        // Test binary contains EICAR/ELF fixtures by construction; exclude Test.
+        v.findings.retain(|f| f.category != Category::Test);
+        assert!(v.score() < 45, "own binary score {} {}", v.score(), v.to_json());
+    }
+}

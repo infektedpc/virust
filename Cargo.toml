@@ -1,0 +1,30 @@
+[package]
+name = "virust"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Fast, light, explainable heuristic scanner for suspicious files, processes and behavior. Report-only."
+
+[[bin]]
+name = "virust"
+path = "src/main.rs"
+
+[features]
+default = ["mini"]
+mini = []
+full = ["mini"]
+advanced = ["full", "dep:notify", "dep:flate2"]
+
+[dependencies]
+goblin = { version = "0.10", default-features = false, features = ["std", "pe32", "pe64", "elf32", "elf64", "mach32", "mach64", "archive", "te", "endian_fd"] }
+memchr = { version = "2", default-features = false, features = ["std"] }
+aho-corasick = { version = "1.1", default-features = false, features = ["std"] }
+notify = { version = "8", optional = true, default-features = false, features = ["macos_fsevent"] }
+flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+opt-level = "s"
