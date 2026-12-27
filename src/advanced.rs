@@ -1,7 +1,8 @@
 //! Tier 3 (Advanced): thorough, not quick. Watch/canary/ransomware/beacon,
 //! bounded archive recursion, capa-lite capability naming.
-//! NOT here (honest absence, not stubs): YARA-X (crate not vendored; size
-//! unmeasured), eBPF/fanotify (root + nightly/bpf-linker), ML scorer
+//! YARA-X is opt-in behind the `yara` feature (not in `advanced` preset;
+//! size measured in README). NOT here (honest absence, not stubs):
+//! eBPF/fanotify (root + nightly/bpf-linker), ML scorer
 //! (needs labelled data + runtime). See README.
 
 use crate::{Category, Finding, Verdict};
@@ -174,6 +175,30 @@ pub fn watch_dir(dir: &Path, dur: Duration) -> Verdict {
     v
 }
 
+
+/// Opt-in daemon watch (Advanced only): loop bounded watch windows +
+/// canary check, print verdicts locally. Report-only, no network, no
+/// stored telemetry history. `iterations` None = until killed (systemd
+/// unit shipped in packaging/, not installed). Idle cost is the notify
+/// watcher + one snapshot diff per window; measured in README.
+pub fn daemon_watch<F: FnMut(&Verdict)>(dir: &Path, window: Duration,
+                                        iterations: Option<u64>, mut emit: F) {
+    let canaries: Vec<PathBuf> = ["canary-aaa-do-not-touch.txt",
+        "canary-mmm-do-not-touch.docx", "canary-zzz-do-not-touch.pdf"]
+        .iter().map(|n| dir.join(n)).filter(|p| p.exists()).collect();
+    let mut n = 0u64;
+    loop {
+        let v = watch_dir(dir, window);
+        emit(&v);
+        if !canaries.is_empty() {
+            let c = check_canaries(&canaries);
+            if !c.findings.is_empty() { emit(&c); }
+        }
+        n += 1;
+        if iterations.map(|max| n >= max).unwrap_or(false) { break; }
+    }
+}
+
 /// Bounded archive recursion: zip (stored+deflate) and tar, depth/size/ratio
 /// capped. Members scanned with the same core; verdicts prefixed archive!member.
 pub fn scan_archive(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
@@ -309,6 +334,26 @@ pub fn capa_lite(v: &mut Verdict) {
     }
 }
 
+
+/// YARA-X (opt-in `yara` feature, not in advanced preset): compile
+/// user-supplied rules, scan bytes, each matching rule is a finding.
+/// Rules are data the user chose; engine never fetches rules itself.
+#[cfg(feature = "yara")]
+pub fn yara_scan(rules_text: &str, path: &str, data: &[u8]) -> Result<Verdict, String> {
+    let rules = yara_x::compile(rules_text).map_err(|e| e.to_string())?;
+    let mut scanner = yara_x::Scanner::new(&rules);
+    let results = scanner.scan(data).map_err(|e| e.to_string())?;
+    let mut v = Verdict { path: path.into(), size: data.len() as u64,
+        format: "yara".into(), ..Default::default() };
+    for rule in results.matching_rules() {
+        // Rule identifiers are user data; leak bounded by rule count.
+        let id: &'static str = Box::leak(format!("yara.{}", rule.identifier()).into_boxed_str());
+        v.findings.push(Finding::new(id, Category::External, 20,
+            format!("YARA rule {} matched", rule.identifier())));
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,6 +388,23 @@ mod tests {
         std::fs::write(&paths[0], b"encrypted!").unwrap();
         assert!(check_canaries(&paths).score() >= 30);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test] fn daemon_bounded_iterations() {
+        let dir = std::env::temp_dir().join(format!("virust-daemon-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = 0;
+        daemon_watch(&dir, Duration::from_millis(50), Some(2), |_| seen += 1);
+        assert_eq!(seen, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(feature = "yara")]
+    #[test] fn yara_rule_matches() {
+        let v = yara_scan("rule t { strings: $a = \"evil-marker\" condition: $a }",
+            "x.bin", b"xx evil-marker yy").unwrap();
+        assert!(v.score() >= 20, "{}", v.to_json());
+        let clean = yara_scan("rule t { strings: $a = \"evil-marker\" condition: $a }",
+            "x.bin", b"clean").unwrap();
+        assert_eq!(clean.score(), 0);
     }
     #[test] fn zip_stored_eicar_member() {
         // Hand-build a stored zip containing EICAR.

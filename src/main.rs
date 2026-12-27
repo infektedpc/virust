@@ -27,7 +27,11 @@ fn usage() {
         eprintln!("  virust watch <dir> [--seconds N] [--json]   ransomware-shaped rename watch");
         eprintln!("  virust canary plant|check <dir> [--json]");
         eprintln!("  virust beacon <file-of-timestamps> [--json]  one epoch-seconds value per line");
+        eprintln!("  virust daemon <dir> [--window-seconds N] [--iterations N] [--json]  opt-in watch loop, local report only");
     }
+    #[cfg(feature = "yara")]
+    eprintln!("  virust yara <rules-file> <path...> [--json]  YARA-X rules you supply, scanned locally");
+    eprintln!("privacy: all telemetry is local /proc + local files, scored and printed locally; nothing leaves the box");
     eprintln!("exit: 0 clean-leaning, 1 suspicious, 2 likely-malicious+, 3 error");
 }
 
@@ -171,6 +175,39 @@ fn main() -> ExitCode {
                 }
                 Err(e) => { eprintln!("{}", e); ExitCode::from(3) }
             }
+        }
+        #[cfg(feature = "advanced")]
+        "daemon" => {
+            let Some(dir) = args.get(1) else { usage(); return ExitCode::from(3) };
+            let window: u64 = opt("--window-seconds").and_then(|s| s.parse().ok()).unwrap_or(60);
+            let iterations: Option<u64> = opt("--iterations").and_then(|s| s.parse().ok());
+            let mut worst = 0u8;
+            virust::advanced::daemon_watch(std::path::Path::new(dir),
+                std::time::Duration::from_secs(window), iterations,
+                |v| { worst = worst.max(print_verdicts(std::slice::from_ref(v), json, 0)); });
+            ExitCode::from(worst)
+        }
+        #[cfg(feature = "yara")]
+        "yara" => {
+            let (Some(rules_file), true) = (args.get(1), args.len() > 2) else {
+                usage(); return ExitCode::from(3)
+            };
+            let rules = match std::fs::read_to_string(rules_file) {
+                Ok(r) => r,
+                Err(e) => { eprintln!("{}", e); return ExitCode::from(3) }
+            };
+            let mut vs = Vec::new();
+            for path in &args[2..] {
+                if path == "--json" { continue; }
+                match std::fs::read(path) {
+                    Ok(data) => match virust::advanced::yara_scan(&rules, path, &data) {
+                        Ok(v) => vs.push(v),
+                        Err(e) => { eprintln!("yara: {}", e); return ExitCode::from(3) }
+                    },
+                    Err(e) => { eprintln!("{}: {}", path, e); return ExitCode::from(3) }
+                }
+            }
+            ExitCode::from(print_verdicts(&vs, json, 0))
         }
         other => {
             eprintln!("unknown command {:?} (tier {})", other, tier());

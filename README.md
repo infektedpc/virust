@@ -9,26 +9,45 @@ never "virus found" on heuristics alone. GPL-3.0-or-later.
 
 | Tier | Binary bytes | /usr/bin corpus (1,016 files, 322 MB) |
 |---|---|---|
-| mini | 743,424 | 3.08 s single-thread (~104 MB/s) |
-| full | 810,368 | 2.54 s with --jobs 4 |
-| advanced | 1,018,144 | — |
+| mini | 751,320 | corpus below |
+| full | 822,856 | corpus below |
+| advanced | 1,032,152 | — |
+| yara (opt-in) | 10,206,888 | YARA-X engine weight, measured |
 
-Mini and Full under 1 MB; Advanced crossed 1 MB with gzip recursion. Mini opt-level comparison: `s` 743,424 B / 3.08 s,
-`z` 753,064 B, `3` 841,944 B / 2.77 s. `s` shipped (smallest, near-fastest).
+Mini and Full under 1 MB. YARA-X is an opt-in `yara` feature, NOT in
+the advanced preset: +9,174,736 bytes over advanced and ~9m10s release
+build in sandbox. That is the measured cost of a real rule engine;
+tiers stay lean by leaving it out unless asked.
 
-Benign corpus FP: /usr/bin scan, 2/1,016 files ≥20 suspicious
-(gh 24, node 28 — string/import vocabulary), 0/1,016 ≥45.
-Self-scan: mini 10, full/advanced 20 (detector vocabulary in evidence
+Benign corpus FP gate (`scripts/fp-gate.sh`, fails on any ≥45 or
+>10 files ≥20): 3,397 files (/usr/bin, /usr/sbin, /bin, /usr/libexec,
+/usr/lib/x86_64-linux-gnu, ~/.cargo/bin), 0/3,397 ≥20 suspicious,
+0/3,397 ≥45, 13.2 s with --jobs 4. Calibration that got there: pipe-sh
+family counted once, weak vocabulary halved in large string-rich
+binaries (gh 24→13, node 28→14), ELF library exports not scored as
+imports (libc.so.6 32→clean), .gnu.hash entropy excluded, LOLBin
+sequences same-line only (apt-key), memsz-inflation executable
+segments only (cc1plus). EICAR still 100, synthetic curl|sh script 31.
+Self-scan: mini/full 20, advanced 28 (detector vocabulary in evidence
 strings; pattern table itself is XOR-encoded).
 
-Tests: mini 10, full 15, advanced 21, clippy clean all tiers.
+Daemon idle (advanced, measured): 2,988 kB RSS, 0 CPU ticks in first
+second of a watch window.
+
+Tests: mini 14, full 21, advanced 28, clippy clean all tiers.
+YARA feature compile+CLI proven (rule match scores 20); its unit test
+exists behind the feature but debug-building yara-x deps was not run.
 
 ## Build
 
     cargo build --release --features mini      # or full / advanced
 
 Deps: goblin (minimal features, PE/ELF/Mach-O), memchr, aho-corasick;
-advanced adds notify + flate2. Hand-rolled CLI/JSON/rules parser.
+advanced adds notify + flate2; opt-in yara adds yara-x (10.2 MB binary,
+see above). Hand-rolled CLI/JSON/rules parser.
+
+Privacy: all telemetry is local /proc + local files, scored and printed
+locally. Nothing leaves the box, no history stored, no network calls.
 
 ## Use
 
@@ -38,6 +57,8 @@ advanced adds notify + flate2. Hand-rolled CLI/JSON/rules parser.
     virust watch <dir> --seconds N   # advanced: ransomware rename shape
     virust canary plant|check <dir>  # advanced
     virust beacon <timestamps-file>  # advanced: CV < 0.4, n > 20
+    virust daemon <dir> [--window-seconds N] [--iterations N]  # advanced opt-in watch loop
+    virust yara <rules-file> <path...>  # yara feature only
 
 Exit: 0 clean-leaning, 1 suspicious (≥20), 2 likely-malicious+ (≥45), 3 error.
 Every point is a finding {id, category, points, evidence}; category caps
@@ -57,41 +78,51 @@ External rules (full+), data-only, TOML-like subset:
   capability combos (injection/hollowing/keylog/crypto-enumerate),
   string patterns (ascii+UTF16, one aho-corasick pass), magic vs
   extension mismatch, double extension, embedded PE/ELF, PE overlay,
-  few-strings signal, EICAR test string.
+  PE TLS callbacks, embedded PE/high entropy in .rsrc, Mach-O
+  unsigned/ad-hoc/dangerous entitlements/writable rpath, fat-slice
+  recursion, LOLBin sequences in scripts (download|sh, decode-exec,
+  /dev/tcp, netcat-exec; same-line, ATT&CK-tagged), few-strings
+  signal, EICAR test string.
 - **Full**: + /proc snapshot (deleted/memfd exe, exe in /tmp|/dev/shm,
   masquerade, odd parentage, RWX/anon-exec maps, LD_PRELOAD),
+  telemetry sequence heuristics (LOLBin cmdlines, browser/office→shell→
+  download chain, anti-forensics shape; local only, see Privacy),
   persistence audit (cron/systemd/authorized_keys/profiles/ld.so.preload),
   network snapshot (listening/established, abused ports), external
   rules, parallel scan.
 - **Advanced**: + watch (notify + snapshot-diff rename analysis),
-  canary files, ransomware shape, beacon CV analysis, bounded zip/tar
-  recursion (depth 3, 64 MiB/member, 256 MiB total, ratio + zip-slip
-  findings), capa-lite capability naming with ATT&CK tags.
+  opt-in daemon watch loop (systemd unit in packaging/, shipped not
+  installed, canary check integrated), canary files, ransomware shape,
+  beacon CV analysis, bounded zip/tar/gzip recursion (depth 3,
+  64 MiB/member, 256 MiB total, ratio + zip-slip findings), capa-lite
+  capability naming with ATT&CK tags. **Yara** (separate opt-in
+  feature): YARA-X rules you supply, scanned locally.
 
 ## Honest limits
 
-- No signatures beyond EICAR (plumbing test only), no cloud, no daemon
-  except bounded `watch`, no quarantine/delete/blocking.
+- No signatures beyond EICAR (plumbing test only), no cloud, daemon
+  only as explicit opt-in `daemon` command, no quarantine/delete/blocking.
 - Userspace ceiling: snapshot misses short-lived processes; cannot
   reliably catch injection into other processes or kernel rootkits.
   Root sees all processes; same-user otherwise.
 - Zip reader: local-header walk; data-descriptor zips (comp_size=0 in
-  local header) stop early. No 7z/rar/gzip-archive recursion yet.
-- **Absent, not stubbed**: YARA-X (crate not vendored in sandbox,
-  size unmeasured), eBPF/fanotify (root + nightly/bpf-linker),
+  local header) stop early. No 7z/rar recursion.
+- **Absent, not stubbed**: eBPF/fanotify (root + nightly/bpf-linker),
   ML scorer (needs labelled data + runtime; Advanced-only capped
-  contributor per design), Mach-O entitlements/codesign parsing,
-  PE resources/TLS callbacks, emulation.
+  contributor per design), emulation, DER-entitlement decoding beyond
+  key-name scan, PE resource directory tree walk (section-level scan
+  only), Authenticode chain validation (unsigned noted, not scored).
 - Heuristics miss: entropy dilution, renamed packer sections,
-  import-by-hash, encrypted strings, LOLBins with malicious args,
-  signed malware, slow ransomware, high-jitter beaconing.
-- Scores are starting weights calibrated on one benign corpus
-  (/usr/bin). Recalibrate before trusting bands elsewhere.
+  import-by-hash, encrypted strings, signed malware, slow ransomware,
+  high-jitter beaconing, LOLBin args split across lines/processes.
+- Scores calibrated on one sandbox benign corpus (3,397 files, 0 FP
+  at ≥20). Recalibrate before trusting bands elsewhere; run
+  scripts/fp-gate.sh on your box.
 
 ## Next rounds queued
 
-1. YARA-X behind advanced feature + measure size (needs network/vendor).
-2. Mach-O entitlements, PE TLS/resources, gzip/bzip2 archive members.
-3. Larger benign corpus (toolchains, installers, game assets) + FP gate.
-4. Daemon mode for advanced watch (opt-in) with canary integration.
-5. eBPF/fanotify/ML each behind feature with own threat model.
+1. Corpus on Joel's box (toolchains/installers/game assets) + FP gate there.
+2. Data-descriptor zip via central directory; bzip2/7z members.
+3. DER entitlements + Authenticode chain; PE resource tree walk.
+4. eBPF/fanotify/ML each behind feature with own threat model.
+5. Name/repo already Joel's: infektedpc/virust; pushes on his word only.
