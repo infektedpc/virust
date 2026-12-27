@@ -1,0 +1,19 @@
+# Virust daemon watch — opt-in, shipped NOT installed.
+# Install (user service): cp packaging/virust.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now virust
+# Report-only: prints verdicts to the journal, deletes/quarantines nothing,
+# no network. Edit ExecStart path/dir for your box.
+[Unit]
+Description=Virust heuristic watch (report-only, local)
+After=default.target
+
+[Service]
+ExecStart=/usr/local/bin/virust-advanced daemon %h --window-seconds 60 --json
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=%h
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

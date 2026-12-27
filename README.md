@@ -9,9 +9,9 @@ never "virus found" on heuristics alone. GPL-3.0-or-later.
 
 | Tier | Binary bytes | /usr/bin corpus (1,016 files, 322 MB) |
 |---|---|---|
-| mini | 751,320 | corpus below |
-| full | 822,856 | corpus below |
-| advanced | 1,032,152 | — |
+| mini | 753,480 | corpus below |
+| full | 825,064 | corpus below |
+| advanced | 1,034,312 | — |
 | yara (opt-in) | 10,206,888 | YARA-X engine weight, measured |
 
 Mini and Full under 1 MB. YARA-X is an opt-in `yara` feature, NOT in
@@ -34,7 +34,7 @@ strings; pattern table itself is XOR-encoded).
 Daemon idle (advanced, measured): 2,988 kB RSS, 0 CPU ticks in first
 second of a watch window.
 
-Tests: mini 14, full 21, advanced 28, clippy clean all tiers.
+Tests: mini 16, full 23, advanced 30, clippy clean all tiers.
 YARA feature compile+CLI proven (rule match scores 20); its unit test
 exists behind the feature but debug-building yara-x deps was not run.
 
@@ -82,7 +82,12 @@ External rules (full+), data-only, TOML-like subset:
   unsigned/ad-hoc/dangerous entitlements/writable rpath, fat-slice
   recursion, LOLBin sequences in scripts (download|sh, decode-exec,
   /dev/tcp, netcat-exec; same-line, ATT&CK-tagged), few-strings
-  signal, EICAR test string.
+  signal, trigger-hash+tmp-drop+exec pattern class (anacron-backdoor
+  shape: 64-hex trigger + mkstemp-style tmp template + exec sink;
+  each alone scores 0, combination 40 within 64KiB / 15 scattered,
+  pairs 10-12 in proximity only — sudo/libsystemd scattered
+  vocabulary calibrated out, FP gate back to 0/3,397 ≥20;
+  synthetic fixture only, no real sample), EICAR test string.
 - **Full**: + /proc snapshot (deleted/memfd exe, exe in /tmp|/dev/shm,
   masquerade, odd parentage, RWX/anon-exec maps, LD_PRELOAD),
   telemetry sequence heuristics (LOLBin cmdlines, browser/office→shell→

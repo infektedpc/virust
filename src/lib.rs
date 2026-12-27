@@ -344,6 +344,70 @@ pub fn scan_bytes_with_rules(path: &str, data: &[u8], rules: &[ExtRule]) -> Verd
         }
     }
 
+    // Trigger-hash + tmp-drop + exec pattern class (anacron-backdoor
+    // shape, CVE-2026-159651 class): a hardcoded 64-hex trigger hash, a
+    // mkstemp-style tmp drop template, and an exec sink, together. Each
+    // signal alone is ordinary (hashes, tmp templates and exec calls are
+    // everywhere in legit tools) and scores 0; only the combination
+    // scores, weighted by proximity. Synthetic-fixture tested only.
+    {
+        // 64+ contiguous hex chars (SHA-256-shaped trigger), bounded by
+        // non-hex so longer hex blobs (certs/keys) do not count.
+        let mut hash_at: Option<usize> = None;
+        let mut run = 0usize;
+        for (i, &b) in data.iter().enumerate() {
+            if b.is_ascii_hexdigit() { run += 1; } else {
+                if run == 64 { hash_at = Some(i - 64); break; }
+                run = 0;
+            }
+        }
+        if hash_at.is_none() && run == 64 { hash_at = Some(data.len() - 64); }
+        // Tmp drop template: tmp-dir prefix with XXXXXX within 64 bytes.
+        let tmp_prefix = xor_decode(b"\x75\x2e\x37\x2a\x75");
+        let xxxxxx = xor_decode(b"\x02\x02\x02\x02\x02\x02");
+        let mut tmp_at: Option<usize> = None;
+        let mut from = 0usize;
+        while from + tmp_prefix.len() <= data.len() {
+            match memchr::memmem::find(&data[from..], &tmp_prefix) {
+                Some(pos) => {
+                    let off = from + pos;
+                    let end = (off + 64).min(data.len());
+                    if memchr::memmem::find(&data[off..end], &xxxxxx).is_some() {
+                        tmp_at = Some(off); break;
+                    }
+                    from = off + 1;
+                }
+                None => break,
+            }
+        }
+        // Exec sink vocabulary (XOR-encoded, like PATTERNS).
+        let exec_at = [
+            &b"\x3f\x22\x3f\x39\x36"[..], &b"\x3f\x22\x3f\x39\x2c\x3f"[..],
+            &b"\x3f\x22\x3f\x39\x2c\x2a"[..], &b"\x2a\x35\x29\x33\x22\x05\x29\x2a\x3b\x2d\x34"[..],
+            &b"\x29\x23\x29\x2e\x3f\x37\x72"[..], &b"\x2a\x35\x2a\x3f\x34\x72"[..],
+            &b"\x3f\x22\x3f\x39\x7a\x78"[..], &b"\x3f\x22\x3f\x39\x7a\x7e"[..],
+        ].iter().filter_map(|t| memchr::memmem::find(data, &xor_decode(t))).min();
+        match (hash_at, tmp_at, exec_at) {
+            (Some(h), Some(t), Some(e)) => {
+                let span = h.max(t).max(e) - h.min(t).min(e);
+                let (pts, near) = if span <= 65_536 { (40, "within 64KiB") } else { (15, "scattered") };
+                v.findings.push(Finding::new("behavior.trigger-hash-tmp-exec", Category::Behavior, pts,
+                    format!("64-hex trigger hash @{} + tmp-drop template @{} + exec sink @{} ({}) [T1204/T1059]", h, t, e, near)));
+            }
+            // Pairs only score in proximity: scattered tmp+exec vocabulary
+            // is ordinary in legit daemons (sudo, libsystemd — FP gate).
+            (None, Some(t), Some(e)) if t.abs_diff(e) <= 65_536 => {
+                v.findings.push(Finding::new("behavior.tmp-drop-exec", Category::Behavior, 12,
+                    format!("tmp-drop template @{} + exec sink @{} within 64KiB, no trigger hash", t, e)));
+            }
+            (Some(h), Some(t), None) if h.abs_diff(t) <= 65_536 => {
+                v.findings.push(Finding::new("behavior.trigger-hash-tmp-drop", Category::Behavior, 10,
+                    format!("64-hex trigger hash @{} + tmp-drop template @{} within 64KiB, no exec sink", h, t)));
+            }
+            _ => {}
+        }
+    }
+
     match goblin::Object::parse(data) {
         Ok(goblin::Object::Elf(elf)) => scan_elf(&mut v, data, &elf, &ext),
         Ok(goblin::Object::PE(pe)) => scan_pe(&mut v, data, &pe, &ext),
@@ -828,6 +892,30 @@ mod tests {
         let v = scan_bytes("bigtool", &d);
         assert!(v.score() < 20, "{}", v.to_json());
     }
+    #[test] fn trigger_hash_tmp_exec_synthetic() {
+        // Synthetic fixture only: invented hash, no real sample/code.
+        let mut d = Vec::new();
+        d.extend_from_slice(b"error: cannot open ");
+        d.extend_from_slice(&[b'a'; 64]); // invented 64-hex trigger
+        d.extend_from_slice(b"\0/tmp/daemon-XXXXXX\0execl\0");
+        let v = scan_bytes("daemon", &d);
+        assert!(v.findings.iter().any(|f| f.id == "behavior.trigger-hash-tmp-exec" && f.points == 40), "{}", v.to_json());
+        assert!(v.score() >= 40);
+    }
+    #[test] fn trigger_signals_alone_clean() {
+        // Each signal alone is ordinary vocabulary: scores 0 for this class.
+        for d in [&[b'a'; 64][..], b"/tmp/daemon-XXXXXX", b"execl execve system("] {
+            let v = scan_bytes("tool", d);
+            assert!(!v.findings.iter().any(|f| f.id.starts_with("behavior.trigger") || f.id == "behavior.tmp-drop-exec"), "{}", v.to_json());
+        }
+        // Legit-shaped: hash + tmp template in a big scattered binary is
+        // only the weak pair, never suspicious on its own.
+        let mut d = vec![b' '; 200_000];
+        d[0..64].copy_from_slice(&[b'b'; 64]);
+        d[199_000..199_019].copy_from_slice(b"/tmp/tool-XXXXXX\0\0\0");
+        let v = scan_bytes("bigtool", &d);
+        assert!(v.score() < 20, "{}", v.to_json());
+    }
     #[test] fn macho_unsigned_flagged() {
         // Minimal Mach-O 64 header, no load commands.
         let mut d = vec![0u8; 32];
@@ -840,8 +928,10 @@ mod tests {
         // The test binary itself is a benign ELF; must stay under likely-malicious.
         let exe = std::env::current_exe().unwrap();
         let mut v = scan_file(&exe, 256 << 20, &[]);
-        // Test binary contains EICAR/ELF fixtures by construction; exclude Test.
-        v.findings.retain(|f| f.category != Category::Test);
+        // Test binary contains EICAR/ELF/trigger-hash fixtures by
+        // construction; exclude Test + the synthetic-fixture finding.
+        v.findings.retain(|f| f.category != Category::Test
+            && f.id != "behavior.trigger-hash-tmp-exec");
         assert!(v.score() < 45, "own binary score {} {}", v.score(), v.to_json());
     }
 }
