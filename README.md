@@ -5,13 +5,13 @@ Fast, light, explainable. One modular core, three compile-time tiers
 executes, or phones home. Verdict wording is "suspicious + evidence",
 never "virus found" on heuristics alone. GPL-3.0-or-later.
 
-## Measured (2026-12-27, sandbox x86_64, release strip+LTO+panic=abort, opt-level=s)
+## Measured (2026-12-29, sandbox x86_64, release strip+LTO+panic=abort, opt-level=s)
 
 | Tier | Binary bytes | /usr/bin corpus (1,016 files, 322 MB) |
 |---|---|---|
 | mini | 753,480 | corpus below |
-| full | 825,064 | corpus below |
-| advanced | 1,034,312 | — |
+| full | 825,080 | corpus below |
+| advanced | 1,040,496 | — |
 | yara (opt-in) | 10,206,888 | YARA-X engine weight, measured |
 
 Mini and Full under 1 MB. YARA-X is an opt-in `yara` feature, NOT in
@@ -22,7 +22,7 @@ tiers stay lean by leaving it out unless asked.
 Benign corpus FP gate (`scripts/fp-gate.sh`, fails on any ≥45 or
 >10 files ≥20): 3,397 files (/usr/bin, /usr/sbin, /bin, /usr/libexec,
 /usr/lib/x86_64-linux-gnu, ~/.cargo/bin), 0/3,397 ≥20 suspicious,
-0/3,397 ≥45, 13.2 s with --jobs 4. Calibration that got there: pipe-sh
+0/3,397 ≥45, 13.2 s with --jobs 4 (re-verified 2026-12-29: still 0/3,397 ≥20 and 0/3,397 ≥45; 60.6 s wall that run on a CPU-throttled sandbox, not a perf regression claim). Calibration that got there: pipe-sh
 family counted once, weak vocabulary halved in large string-rich
 binaries (gh 24→13, node 28→14), ELF library exports not scored as
 imports (libc.so.6 32→clean), .gnu.hash entropy excluded, LOLBin
@@ -34,7 +34,7 @@ strings; pattern table itself is XOR-encoded).
 Daemon idle (advanced, measured): 2,988 kB RSS, 0 CPU ticks in first
 second of a watch window.
 
-Tests: mini 16, full 23, advanced 30, clippy clean all tiers.
+Tests: mini 16, full 23, advanced 37, clippy clean all tiers.
 YARA feature compile+CLI proven (rule match scores 20); its unit test
 exists behind the feature but debug-building yara-x deps was not run.
 
@@ -99,7 +99,10 @@ External rules (full+), data-only, TOML-like subset:
   opt-in daemon watch loop (systemd unit in packaging/, shipped not
   installed, canary check integrated), canary files, ransomware shape,
   beacon CV analysis, bounded zip/tar/gzip recursion (depth 3,
-  64 MiB/member, 256 MiB total, ratio + zip-slip findings), capa-lite
+  64 MiB/member, 256 MiB total, ratio + zip-slip findings; zip via
+  central directory incl. data-descriptor + ZIP64 members, local-walk
+  fallback; encrypted/unsupported-method/truncated/name-mismatch
+  members are low scored findings, not silent skips), capa-lite
   capability naming with ATT&CK tags. **Yara** (separate opt-in
   feature): YARA-X rules you supply, scanned locally.
 
@@ -110,8 +113,10 @@ External rules (full+), data-only, TOML-like subset:
 - Userspace ceiling: snapshot misses short-lived processes; cannot
   reliably catch injection into other processes or kernel rootkits.
   Root sees all processes; same-user otherwise.
-- Zip reader: local-header walk; data-descriptor zips (comp_size=0 in
-  local header) stop early. No 7z/rar recursion.
+- Zip reader: central directory (data-descriptor + ZIP64 honoured),
+  local-header walk fallback when no usable directory (a descriptor
+  member there still stops the walk). No bzip2/lzma member decoding,
+  no 7z/rar recursion; unscannable members score low, see above.
 - **Absent, not stubbed**: eBPF/fanotify (root + nightly/bpf-linker),
   ML scorer (needs labelled data + runtime; Advanced-only capped
   contributor per design), emulation, DER-entitlement decoding beyond
@@ -127,7 +132,7 @@ External rules (full+), data-only, TOML-like subset:
 ## Next rounds queued
 
 1. Corpus on Joel's box (toolchains/installers/game assets) + FP gate there.
-2. Data-descriptor zip via central directory; bzip2/7z members.
+2. bzip2/lzma zip members; 7z members.
 3. DER entitlements + Authenticode chain; PE resource tree walk.
 4. eBPF/fanotify/ML each behind feature with own threat model.
 5. Name/repo already Joel's: infektedpc/virust; pushes on his word only.

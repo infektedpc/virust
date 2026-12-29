@@ -235,54 +235,235 @@ fn member_verdict(path: &Path, name: &str, bytes: &[u8], depth: usize, out: &mut
     }
 }
 
+fn zip_finding(path: &Path, name: &str, id: &'static str, points: u32, evidence: String) -> Verdict {
+    let mut v = Verdict { path: format!("{}!{}", path.display(), name),
+        format: "archive-member".into(), ..Default::default() };
+    v.findings.push(Finding::new(id, Category::Archive, points, evidence));
+    v
+}
+
+/// Decompress (stored/deflate) and scan one member. Returns false when the
+/// 256 MiB total-expansion cap stops the whole archive. Unscannable members
+/// (encrypted, unsupported method, truncated) are findings, not silent skips:
+/// "could not look" is evidence, scored low and archive-capped (20).
+struct ZipMember<'a> {
+    name: &'a str,
+    method: u16,
+    flags: u16,
+    comp: &'a [u8],
+}
+
+fn zip_member(path: &Path, m: ZipMember, depth: usize,
+              total_out: &mut u64, out: &mut Vec<Verdict>) -> bool {
+    let (name, method, flags, comp) = (m.name, m.method, m.flags, m.comp);
+    if flags & 0x1 != 0 {
+        out.push(zip_finding(path, name, "archive.encrypted-member", 8,
+            format!("member {} is encrypted; contents not scanned", name)));
+        return true;
+    }
+    let bytes: Option<Vec<u8>> = match method {
+        0 => Some(comp.to_vec()),
+        8 => {
+            let mut d = flate2::read::DeflateDecoder::new(comp);
+            let mut buf = Vec::new();
+            // Cap decompressed member at 64 MiB, total 256 MiB (zip-bomb guard).
+            match d.by_ref().take(64 << 20).read_to_end(&mut buf) {
+                Ok(_) => Some(buf),
+                Err(_) => None,
+            }
+        }
+        _ => {
+            out.push(zip_finding(path, name, "archive.unsupported-method", 6,
+                format!("member {} uses compression method {}; contents not scanned", name, method)));
+            return true;
+        }
+    };
+    if let Some(bytes) = bytes {
+        *total_out += bytes.len() as u64;
+        if *total_out > 256 << 20 {
+            let mut v = Verdict { path: path.to_string_lossy().into(), format: "archive".into(), ..Default::default() };
+            v.findings.push(Finding::new("archive.expansion-cap", Category::Archive, 15,
+                "archive expansion exceeded 256 MiB cap; stopped (zip-bomb shape)"));
+            out.push(v);
+            return false;
+        }
+        if !comp.is_empty() && bytes.len() / comp.len() > 100 && bytes.len() > 1 << 20 {
+            out.push(zip_finding(path, name, "archive.high-ratio", 12,
+                format!("member expands {}x ({} -> {} bytes)",
+                    bytes.len() / comp.len(), comp.len(), bytes.len())));
+        }
+        member_verdict(path, name, &bytes, depth, out);
+    }
+    true
+}
+
+struct CentralEntry {
+    name: String,
+    method: u16,
+    flags: u16,
+    comp_size: u64,
+    local_offset: u64,
+}
+
+fn u16le(d: &[u8], i: usize) -> u16 { u16::from_le_bytes([d[i], d[i + 1]]) }
+fn u32le(d: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]])
+}
+fn u64le(d: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3],
+                        d[i + 4], d[i + 5], d[i + 6], d[i + 7]])
+}
+
+/// Parse the central directory via the End Of Central Directory record
+/// (ZIP64 locator/record honoured). This is what makes data-descriptor
+/// members scannable: their local headers carry comp_size 0, the real
+/// sizes live only here. None = no usable directory; caller falls back
+/// to the local-header walk. All offsets/sizes bounds-checked.
+fn zip_central_directory(data: &[u8]) -> Option<Vec<CentralEntry>> {
+    if data.len() < 22 { return None; }
+    let window = data.len().min(22 + 65_535);
+    let start = data.len() - window;
+    let mut eocd = None;
+    for i in (start..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06"
+            && i + 22 + u16le(data, i + 20) as usize == data.len() {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let eocd = eocd?;
+    let mut total = u16le(data, eocd + 10) as u64;
+    let mut cd_size = u32le(data, eocd + 12) as u64;
+    let mut cd_offset = u32le(data, eocd + 16) as u64;
+    if total == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        // ZIP64: locator (20 bytes) sits right before the EOCD.
+        if eocd < 20 || &data[eocd - 20..eocd - 16] != b"PK\x06\x07" { return None; }
+        let rec = usize::try_from(u64le(data, eocd - 20 + 8)).ok()?;
+        if rec + 56 > data.len() || &data[rec..rec + 4] != b"PK\x06\x06" { return None; }
+        total = u64le(data, rec + 32);
+        cd_size = u64le(data, rec + 40);
+        cd_offset = u64le(data, rec + 48);
+    }
+    let mut i = usize::try_from(cd_offset).ok()?;
+    let cd_end = i.checked_add(usize::try_from(cd_size).ok()?)?.min(data.len());
+    let mut entries = Vec::new();
+    while (entries.len() as u64) < total && i + 46 <= cd_end
+        && &data[i..i + 4] == b"PK\x01\x02" {
+        let flags = u16le(data, i + 8);
+        let method = u16le(data, i + 10);
+        let mut comp_size = u32le(data, i + 20) as u64;
+        let mut uncomp_size = u32le(data, i + 24) as u64;
+        let name_len = u16le(data, i + 28) as usize;
+        let extra_len = u16le(data, i + 30) as usize;
+        let comment_len = u16le(data, i + 32) as usize;
+        let mut local_offset = u32le(data, i + 42) as u64;
+        let name_start = i + 46;
+        let extra_start = name_start.checked_add(name_len)?;
+        let next = extra_start.checked_add(extra_len)?.checked_add(comment_len)?;
+        if next > cd_end { break; }
+        let name = String::from_utf8_lossy(&data[name_start..extra_start]).into_owned();
+        // ZIP64 extra field (0x0001): values present, in order, only for
+        // fields saturated at 0xFFFFFFFF in the fixed part.
+        if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF
+            || local_offset == 0xFFFF_FFFF {
+            let mut j = extra_start;
+            while j + 4 <= extra_start + extra_len {
+                let tag = u16le(data, j);
+                let len = u16le(data, j + 2) as usize;
+                let body = j + 4;
+                if body + len > extra_start + extra_len { break; }
+                if tag == 0x0001 {
+                    let mut k = body;
+                    for slot in [&mut uncomp_size, &mut comp_size, &mut local_offset] {
+                        if *slot == 0xFFFF_FFFF && k + 8 <= body + len {
+                            *slot = u64le(data, k);
+                            k += 8;
+                        }
+                    }
+                }
+                j = body + len;
+            }
+        }
+        entries.push(CentralEntry { name, method, flags, comp_size, local_offset });
+        i = next;
+    }
+    if entries.is_empty() { None } else { Some(entries) }
+}
+
 fn scan_zip(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
     let mut out = Vec::new();
-    let mut i = 0usize;
     let mut total_out: u64 = 0;
+    if let Some(entries) = zip_central_directory(data) {
+        const MAX_MEMBERS: usize = 10_000;
+        if entries.len() > MAX_MEMBERS {
+            out.push(zip_finding(path, "", "archive.too-many-members", 10,
+                format!("{} members; only first {} scanned", entries.len(), MAX_MEMBERS)));
+        }
+        for e in entries.iter().take(MAX_MEMBERS) {
+            let lo = match usize::try_from(e.local_offset) {
+                Ok(v) if v + 30 <= data.len() && &data[v..v + 4] == b"PK\x03\x04" => v,
+                _ => {
+                    out.push(zip_finding(path, &e.name, "archive.truncated-member", 10,
+                        format!("member {} local header at {} missing/out of bounds",
+                            e.name, e.local_offset)));
+                    continue;
+                }
+            };
+            let lname_len = u16le(data, lo + 26) as usize;
+            let lextra_len = u16le(data, lo + 28) as usize;
+            let data_start = lo + 30 + lname_len + lextra_len;
+            if data_start > data.len() {
+                out.push(zip_finding(path, &e.name, "archive.truncated-member", 10,
+                    format!("member {} local header overruns file", e.name)));
+                continue;
+            }
+            // Central vs local name disagreement is an anti-analysis shape:
+            // tools listing one name extract another.
+            let local_name = String::from_utf8_lossy(
+                &data[lo + 30..lo + 30 + lname_len]).into_owned();
+            if local_name != e.name {
+                out.push(zip_finding(path, &e.name, "archive.name-mismatch", 10,
+                    format!("central name {:?} != local name {:?}", e.name, local_name)));
+            }
+            let comp_end = match usize::try_from(e.comp_size).ok()
+                .and_then(|s| data_start.checked_add(s)) {
+                Some(end) if end <= data.len() => end,
+                _ => {
+                    out.push(zip_finding(path, &e.name, "archive.truncated-member", 10,
+                        format!("member {} claims {} compressed bytes past end of file",
+                            e.name, e.comp_size)));
+                    continue;
+                }
+            };
+            if !zip_member(path, ZipMember { name: &e.name, method: e.method,
+                           flags: e.flags, comp: &data[data_start..comp_end] },
+                           depth, &mut total_out, &mut out) {
+                break;
+            }
+        }
+        return out;
+    }
+    // Fallback: local-header walk (no usable central directory).
+    let mut i = 0usize;
     while i + 30 <= data.len() && &data[i..i + 4] == b"PK\x03\x04" {
-        let method = u16::from_le_bytes([data[i + 8], data[i + 9]]);
-        let comp_size = u32::from_le_bytes([data[i + 18], data[i + 19], data[i + 20], data[i + 21]]) as usize;
-        let name_len = u16::from_le_bytes([data[i + 26], data[i + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([data[i + 28], data[i + 29]]) as usize;
+        let flags = u16le(data, i + 6);
+        let method = u16le(data, i + 8);
+        let comp_size = u32le(data, i + 18) as usize;
+        let name_len = u16le(data, i + 26) as usize;
+        let extra_len = u16le(data, i + 28) as usize;
         let name_start = i + 30;
         let data_start = name_start + name_len + extra_len;
         if data_start > data.len() { break; }
         let name = String::from_utf8_lossy(&data[name_start..name_start + name_len]).into_owned();
-        // Data-descriptor zips have comp_size 0 in local header; stop (honest limit).
-        if comp_size == 0 { break; }
+        // Data-descriptor member (flag bit 3) with no central directory:
+        // size unknown here, cannot walk further. A plain comp_size 0 is
+        // just an empty member; keep walking past it.
+        if comp_size == 0 && flags & 0x8 != 0 { break; }
         let comp_end = (data_start + comp_size).min(data.len());
-        let comp = &data[data_start..comp_end];
-        let bytes: Option<Vec<u8>> = match method {
-            0 => Some(comp.to_vec()),
-            8 => {
-                let mut d = flate2::read::DeflateDecoder::new(comp);
-                let mut buf = Vec::new();
-                // Cap decompressed member at 64 MiB, total 256 MiB (zip-bomb guard).
-                match d.by_ref().take(64 << 20).read_to_end(&mut buf) {
-                    Ok(_) => Some(buf),
-                    Err(_) => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some(bytes) = bytes {
-            total_out += bytes.len() as u64;
-            if total_out > 256 << 20 {
-                let mut v = Verdict { path: path.to_string_lossy().into(), format: "archive".into(), ..Default::default() };
-                v.findings.push(Finding::new("archive.expansion-cap", Category::Archive, 15,
-                    "archive expansion exceeded 256 MiB cap; stopped (zip-bomb shape)"));
-                out.push(v);
-                break;
-            }
-            if comp_size > 0 && bytes.len() / comp_size.max(1) > 100 && bytes.len() > 1 << 20 {
-                let mut v = Verdict { path: format!("{}!{}", path.display(), name),
-                    format: "archive-member".into(), ..Default::default() };
-                v.findings.push(Finding::new("archive.high-ratio", Category::Archive, 12,
-                    format!("member expands {}x ({} -> {} bytes)",
-                        bytes.len() / comp_size.max(1), comp_size, bytes.len())));
-                out.push(v);
-            }
-            member_verdict(path, &name, &bytes, depth, &mut out);
+        if !zip_member(path, ZipMember { name: &name, method, flags,
+                       comp: &data[data_start..comp_end] },
+                       depth, &mut total_out, &mut out) {
+            break;
         }
         i = comp_end;
     }
@@ -422,5 +603,135 @@ mod tests {
         z.extend_from_slice(payload);
         let vs = scan_archive(Path::new("test.zip"), &z, 0);
         assert!(vs.iter().any(|v| v.score() >= 70), "{:?}", vs.iter().map(|v| v.to_json()).collect::<Vec<_>>());
+    }
+
+    const EICAR: &[u8] =
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+
+    /// Synthetic stored-zip builder: (central_name, local_name, flags,
+    /// method, payload, claimed_comp_size). Flag bit 3 = data descriptor
+    /// (local sizes zeroed, descriptor after payload). CRC left 0;
+    /// our reader does not check it. No real samples, fixtures only.
+    type ZipFixture<'a> = (&'a str, &'a str, u16, u16, &'a [u8], Option<u32>);
+    fn build_zip(entries: &[ZipFixture]) -> Vec<u8> {
+        let mut z = Vec::new();
+        let mut central = Vec::new();
+        for (cname, lname, flags, method, payload, claimed) in entries {
+            let local_offset = z.len() as u32;
+            let comp = claimed.unwrap_or(payload.len() as u32);
+            let descriptor = flags & 0x8 != 0;
+            z.extend_from_slice(b"PK\x03\x04");
+            z.extend_from_slice(&20u16.to_le_bytes());
+            z.extend_from_slice(&flags.to_le_bytes());
+            z.extend_from_slice(&method.to_le_bytes());
+            z.extend_from_slice(&[0, 0, 0, 0]); // time, date
+            z.extend_from_slice(&[0, 0, 0, 0]); // crc
+            if descriptor {
+                z.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+            } else {
+                z.extend_from_slice(&comp.to_le_bytes());
+                z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            }
+            z.extend_from_slice(&(lname.len() as u16).to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(lname.as_bytes());
+            z.extend_from_slice(payload);
+            if descriptor {
+                z.extend_from_slice(b"PK\x07\x08");
+                z.extend_from_slice(&[0, 0, 0, 0]);
+                z.extend_from_slice(&comp.to_le_bytes());
+                z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            }
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&[20, 0, 20, 0]); // made-by, needed
+            central.extend_from_slice(&flags.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&[0, 0, 0, 0]); // time, date
+            central.extend_from_slice(&[0, 0, 0, 0]); // crc
+            central.extend_from_slice(&comp.to_le_bytes());
+            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(cname.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]); // extra, comment, disk, int-attrs
+            central.extend_from_slice(&[0, 0, 0, 0]); // ext-attrs
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(cname.as_bytes());
+        }
+        let cd_offset = z.len() as u32;
+        let cd_size = central.len() as u32;
+        z.extend_from_slice(&central);
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&[0, 0, 0, 0]); // disk numbers
+        z.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_offset.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z
+    }
+
+    fn finding_ids(vs: &[Verdict]) -> Vec<&'static str> {
+        vs.iter().flat_map(|v| v.findings.iter().map(|f| f.id)).collect()
+    }
+
+    #[test] fn zip_data_descriptor_eicar_member() {
+        // Local sizes zeroed (bit 3); only the central directory knows
+        // the size. Previously the scan stopped at this member.
+        let z = build_zip(&[("evil.txt", "evil.txt", 0x8, 0, EICAR, None)]);
+        let vs = scan_archive(Path::new("dd.zip"), &z, 0);
+        assert!(vs.iter().any(|v| v.score() >= 70),
+            "{:?}", vs.iter().map(|v| v.to_json()).collect::<Vec<_>>());
+    }
+    #[test] fn zip_benign_central_directory_clean() {
+        let z = build_zip(&[
+            ("readme.txt", "readme.txt", 0, 0, b"hello world, plain notes\n", None),
+            ("empty.txt", "empty.txt", 0, 0, b"", None),
+            ("notes.txt", "notes.txt", 0x8, 0, b"more plain notes here\n", None),
+        ]);
+        let vs = scan_archive(Path::new("benign.zip"), &z, 0);
+        assert!(vs.iter().all(|v| v.score() == 0),
+            "{:?}", vs.iter().map(|v| v.to_json()).collect::<Vec<_>>());
+    }
+    #[test] fn zip_encrypted_member_flagged_not_scanned() {
+        let z = build_zip(&[("secret.txt", "secret.txt", 0x1, 0, EICAR, None)]);
+        let vs = scan_archive(Path::new("enc.zip"), &z, 0);
+        assert_eq!(finding_ids(&vs), ["archive.encrypted-member"]);
+        assert_eq!(vs[0].score(), 8); // unscannable noted, below suspicious 20
+    }
+    #[test] fn zip_unsupported_method_flagged() {
+        let z = build_zip(&[("data.bin", "data.bin", 0, 12, b"not really bzip2", None)]);
+        let vs = scan_archive(Path::new("bz.zip"), &z, 0);
+        assert_eq!(finding_ids(&vs), ["archive.unsupported-method"]);
+        assert_eq!(vs[0].score(), 6);
+    }
+    #[test] fn zip_central_local_name_mismatch() {
+        let z = build_zip(&[("readme.txt", "evil.txt", 0, 0, b"plain contents\n", None)]);
+        let vs = scan_archive(Path::new("mm.zip"), &z, 0);
+        assert_eq!(finding_ids(&vs), ["archive.name-mismatch"]);
+        assert_eq!(vs[0].score(), 10);
+    }
+    #[test] fn zip_truncated_member_no_panic() {
+        let z = build_zip(&[("big.bin", "big.bin", 0, 0, b"tiny", Some(1_000_000))]);
+        let vs = scan_archive(Path::new("trunc.zip"), &z, 0);
+        assert_eq!(finding_ids(&vs), ["archive.truncated-member"]);
+        assert_eq!(vs[0].score(), 10);
+    }
+    #[test] fn zip_local_walk_empty_member_then_eicar() {
+        // No central directory: empty stored member must not stop the
+        // local walk before the EICAR member behind it.
+        let mut z = Vec::new();
+        for (name, payload) in [("empty.txt", &b""[..]), ("evil.txt", EICAR)] {
+            z.extend_from_slice(b"PK\x03\x04");
+            z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            z.extend_from_slice(&[0, 0, 0, 0]);
+            z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            z.extend_from_slice(&[0, 0]);
+            z.extend_from_slice(name.as_bytes());
+            z.extend_from_slice(payload);
+        }
+        let vs = scan_archive(Path::new("local.zip"), &z, 0);
+        assert!(vs.iter().any(|v| v.score() >= 70),
+            "{:?}", vs.iter().map(|v| v.to_json()).collect::<Vec<_>>());
     }
 }
