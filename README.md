@@ -9,32 +9,38 @@ never "virus found" on heuristics alone. GPL-3.0-or-later.
 
 | Tier | Binary bytes | /usr/bin corpus (1,016 files, 322 MB) |
 |---|---|---|
-| mini | 753,480 | corpus below |
-| full | 825,080 | corpus below |
-| advanced | 1,040,496 | — |
+| mini | 754,392 | corpus below |
+| full | 825,736 | corpus below |
+| advanced | 1,062,032 | — |
 | yara (opt-in) | 10,206,888 | YARA-X engine weight, measured |
 
 Mini and Full under 1 MB. YARA-X is an opt-in `yara` feature, NOT in
-the advanced preset: +9,174,736 bytes over advanced and ~9m10s release
+the advanced preset: +9,144,856 bytes over advanced (yara binary
+not rebuilt this round; delta is arithmetic on the measured sizes) and ~9m10s release
 build in sandbox. That is the measured cost of a real rule engine;
 tiers stay lean by leaving it out unless asked.
 
 Benign corpus FP gate (`scripts/fp-gate.sh`, fails on any ≥45 or
 >10 files ≥20): 3,397 files (/usr/bin, /usr/sbin, /bin, /usr/libexec,
 /usr/lib/x86_64-linux-gnu, ~/.cargo/bin), 0/3,397 ≥20 suspicious,
-0/3,397 ≥45, 13.2 s with --jobs 4 (re-verified 2026-12-29: still 0/3,397 ≥20 and 0/3,397 ≥45; 60.6 s wall that run on a CPU-throttled sandbox, not a perf regression claim). Calibration that got there: pipe-sh
+0/3,397 ≥45, 16.9 s with --jobs 4 (re-verified 2026-12-29 after the archive
+round: still 0/3,397 ≥20 and 0/3,397 ≥45; Advanced tier over the
+same corpus, archive recursion + appended-zip tail sniff included,
+also 0 verdicts ≥20 in 15.9 s). Calibration that got there: pipe-sh
 family counted once, weak vocabulary halved in large string-rich
 binaries (gh 24→13, node 28→14), ELF library exports not scored as
 imports (libc.so.6 32→clean), .gnu.hash entropy excluded, LOLBin
 sequences same-line only (apt-key), memsz-inflation executable
-segments only (cc1plus). EICAR still 100, synthetic curl|sh script 31.
+segments only (cc1plus), relocatable .o entropy halved +
+static-no-dynamic ET_EXEC/ET_DYN only (libcrypto.a AES/NIST table
+objects scored 22 when ar recursion first scanned them, now clean). EICAR still 100, synthetic curl|sh script 31.
 Self-scan: mini/full 20, advanced 28 (detector vocabulary in evidence
 strings; pattern table itself is XOR-encoded).
 
 Daemon idle (advanced, measured): 2,988 kB RSS, 0 CPU ticks in first
 second of a watch window.
 
-Tests: mini 16, full 23, advanced 37, clippy clean all tiers.
+Tests: mini 18, full 25, advanced 51, clippy clean all tiers.
 YARA feature compile+CLI proven (rule match scores 20); its unit test
 exists behind the feature but debug-building yara-x deps was not run.
 
@@ -98,11 +104,20 @@ External rules (full+), data-only, TOML-like subset:
 - **Advanced**: + watch (notify + snapshot-diff rename analysis),
   opt-in daemon watch loop (systemd unit in packaging/, shipped not
   installed, canary check integrated), canary files, ransomware shape,
-  beacon CV analysis, bounded zip/tar/gzip recursion (depth 3,
-  64 MiB/member, 256 MiB total, ratio + zip-slip findings; zip via
+  beacon CV analysis, bounded archive recursion (depth 3,
+  64 MiB/member, 256 MiB total, ratio + zip-slip findings) chosen by
+  content, not name: format-by-magic (renamed zip/jar/apk/docx, .tgz),
+  container extensions case-insensitive, appended-zip tail sniff
+  (SFX/polyglot exe still recursed, stub shift applied). Zip via
   central directory incl. data-descriptor + ZIP64 members, local-walk
-  fallback; encrypted/unsupported-method/truncated/name-mismatch
-  members are low scored findings, not silent skips), capa-lite
+  fallback, CRC + uncompressed-size verification, duplicate-member
+  finding; tar ustar prefix + GNU longname/longlink + pax path/link/
+  size overrides + base-256 sizes + header checksum, symlink/hardlink
+  extraction-escape and device-node findings (ordinary ../ library
+  symlinks clean); multi-member gzip; ar (.a/.deb, recursing into
+  data.tar.gz). Encrypted/unsupported-method/corrupt/truncated/
+  name-mismatch members and whole unsupported containers (bzip2/xz/
+  zstd/7z/rar) are low scored findings, not silent skips. capa-lite
   capability naming with ATT&CK tags. **Yara** (separate opt-in
   feature): YARA-X rules you supply, scanned locally.
 
@@ -113,10 +128,13 @@ External rules (full+), data-only, TOML-like subset:
 - Userspace ceiling: snapshot misses short-lived processes; cannot
   reliably catch injection into other processes or kernel rootkits.
   Root sees all processes; same-user otherwise.
-- Zip reader: central directory (data-descriptor + ZIP64 honoured),
-  local-header walk fallback when no usable directory (a descriptor
-  member there still stops the walk). No bzip2/lzma member decoding,
-  no 7z/rar recursion; unscannable members score low, see above.
+- Zip reader: central directory (data-descriptor + ZIP64 honoured,
+  prepended-stub shift applied), local-header walk fallback when no
+  usable directory (a descriptor member there stops the walk and is
+  flagged). No bzip2/lzma zip-member decoding, no bzip2/xz/zstd/7z/rar
+  container recursion; unscannable shapes score low, see above.
+  Archive recursion reads the whole file up to --max-size-mb (default
+  256 MiB) and is skipped, with a note, above it.
 - **Absent, not stubbed**: eBPF/fanotify (root + nightly/bpf-linker),
   ML scorer (needs labelled data + runtime; Advanced-only capped
   contributor per design), emulation, DER-entitlement decoding beyond
