@@ -586,6 +586,10 @@ pub fn scan_bytes_with_rules(path: &str, data: &[u8], rules: &[ExtRule]) -> Verd
         }
     }
 
+    // Document active content (PDF / legacy OLE Office): the classic
+    // delivery shape the executable/archive checks are blind to.
+    scan_document(&mut v, data);
+
     // Container magic sniff (no points): naming the format by content,
     // not extension, is what lets Advanced recurse into a renamed
     // zip/jar/apk/docx or a .tgz. Appended-zip (SFX) is Advanced's
@@ -633,6 +637,16 @@ pub fn scan_bytes_with_rules(path: &str, data: &[u8], rules: &[ExtRule]) -> Verd
             format!("{} executable with .{} extension", v.format, ext),
         ));
     }
+    if matches!(v.format.as_str(), "pdf" | "ole")
+        && ["txt", "jpg", "jpeg", "png", "gif", "mp3", "mp4"].contains(&ext.as_str())
+    {
+        v.findings.push(Finding::new(
+            "context.magic-mismatch",
+            Category::Context,
+            15,
+            format!("{} document with .{} extension", v.format, ext),
+        ));
+    }
     if ext == "exe" && v.format != "pe" {
         v.findings.push(Finding::new(
             "context.exe-not-pe",
@@ -658,6 +672,178 @@ pub fn scan_bytes_with_rules(path: &str, data: &[u8], rules: &[ExtRule]) -> Verd
         }
     }
     v
+}
+
+/// PDF name objects with `#XX` hex escapes decoded (`/Open#41ction` is
+/// `/OpenAction` to a reader; the escape is a classic token-scan
+/// evasion). Only inside a name token: `#` elsewhere (URI fragments,
+/// stream bytes) is left alone so it cannot forge a name.
+fn pdf_names_normalized(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    let mut in_name = false;
+    while i < data.len() {
+        let b = data[i];
+        if b == b'/' {
+            in_name = true;
+            out.push(b);
+            i += 1;
+        } else if in_name
+            && b == b'#'
+            && i + 2 < data.len()
+            && data[i + 1].is_ascii_hexdigit()
+            && data[i + 2].is_ascii_hexdigit()
+        {
+            let hex = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hex(data[i + 1]) * 16 + hex(data[i + 2]));
+            i += 3;
+        } else {
+            // Name ends at whitespace or a delimiter.
+            if b.is_ascii_whitespace() || b"()<>[]{}/%".contains(&b) {
+                in_name = false;
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Offset of a PDF name token, requiring a non-name byte after it so
+/// `/JS` does not match `/JSON` and `/AA` does not match `/Aardvark`.
+fn pdf_name_at(norm: &[u8], name: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    while from + name.len() <= norm.len() {
+        let pos = from + memchr::memmem::find(&norm[from..], name)?;
+        match norm.get(pos + name.len()) {
+            None => return Some(pos),
+            Some(&c) if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'-') => return Some(pos),
+            _ => from = pos + 1,
+        }
+    }
+    None
+}
+
+fn contains_ascii_or_utf16le(data: &[u8], needle: &str) -> Option<usize> {
+    if let Some(p) = memchr::memmem::find(data, needle.as_bytes()) {
+        return Some(p);
+    }
+    let wide: Vec<u8> = needle.bytes().flat_map(|b| [b, 0]).collect();
+    memchr::memmem::find(data, &wide)
+}
+
+/// Active-content heuristics for documents, gated on document magic so
+/// source/docs merely *mentioning* these tokens score nothing (and the
+/// scanner's own binary, which carries the vocabulary, stays clean).
+/// Weak signals alone stay clean-leaning: form JavaScript and embedded
+/// attachments are legitimate; auto-run + script, /Launch, and macro +
+/// auto-exec trigger are the suspicious combinations. Plain-token scan
+/// only: FlateDecode object streams are not inflated in this tier, so
+/// absence of findings is not proof a compressed PDF is inert.
+fn scan_document(v: &mut Verdict, data: &[u8]) {
+    // PDF: header may sit within the first 1024 bytes (reader spec).
+    let head = &data[..data.len().min(1024)];
+    if v.format == "data" {
+        if let Some(hdr) = memchr::memmem::find(head, b"%PDF-") {
+            v.format = "pdf".into();
+            let norm = pdf_names_normalized(data);
+            let js = pdf_name_at(&norm, b"/JavaScript").or_else(|| pdf_name_at(&norm, b"/JS"));
+            let auto = pdf_name_at(&norm, b"/OpenAction").or_else(|| pdf_name_at(&norm, b"/AA"));
+            match (auto, js) {
+                (Some(a), Some(j)) => v.findings.push(Finding::new(
+                    "document.pdf-auto-js",
+                    Category::Behavior,
+                    20,
+                    format!(
+                        "PDF (header @{}) auto-runs JavaScript on open: auto-action @{}, script @{} [T1204.002]",
+                        hdr, a, j
+                    ),
+                )),
+                (None, Some(j)) => v.findings.push(Finding::new(
+                    "document.pdf-js",
+                    Category::Behavior,
+                    6,
+                    format!("PDF contains JavaScript @{} (forms do this too)", j),
+                )),
+                (Some(a), None) => v.findings.push(Finding::new(
+                    "document.pdf-open-action",
+                    Category::Behavior,
+                    5,
+                    format!("PDF open/additional action @{} with no script token", a),
+                )),
+                (None, None) => {}
+            }
+            if let Some(l) = pdf_name_at(&norm, b"/Launch") {
+                v.findings.push(Finding::new(
+                    "document.pdf-launch",
+                    Category::Behavior,
+                    15,
+                    format!(
+                        "PDF /Launch action @{} (runs an external program/file) [T1204.002]",
+                        l
+                    ),
+                ));
+            }
+            if let Some(e) = pdf_name_at(&norm, b"/EmbeddedFiles")
+                .or_else(|| pdf_name_at(&norm, b"/EmbeddedFile"))
+            {
+                v.findings.push(Finding::new(
+                    "document.pdf-embedded-file",
+                    Category::Structure,
+                    6,
+                    format!("PDF carries an embedded file attachment @{}", e),
+                ));
+            }
+            return;
+        }
+    }
+    // Legacy OLE/CFB Office (doc/xls/ppt, also msi): macro storage
+    // stream names live in the CFB directory as UTF-16LE.
+    const OLE_MAGIC: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+    if v.format == "data" && data.starts_with(OLE_MAGIC) {
+        v.format = "ole".into();
+        let macro_at = ["_VBA_PROJECT", "Macros", "ThisDocument", "ThisWorkbook"]
+            .iter()
+            .filter_map(|m| contains_ascii_or_utf16le(data, m).map(|p| (*m, p)))
+            .min_by_key(|(_, p)| *p);
+        if let Some((marker, at)) = macro_at {
+            v.findings.push(Finding::new(
+                "document.ole-macro",
+                Category::Behavior,
+                10,
+                format!(
+                    "OLE document carries VBA macro storage ({} @{})",
+                    marker, at
+                ),
+            ));
+            // Trigger names only score with macro storage present: the
+            // same words in document body text are just text.
+            let trigger = [
+                "AutoOpen",
+                "AutoExec",
+                "AutoClose",
+                "AutoNew",
+                "Document_Open",
+                "Document_Close",
+                "Workbook_Open",
+                "Workbook_Activate",
+            ]
+            .iter()
+            .filter_map(|t| contains_ascii_or_utf16le(data, t).map(|p| (*t, p)))
+            .min_by_key(|(_, p)| *p);
+            if let Some((name, at)) = trigger {
+                v.findings.push(Finding::new(
+                    "document.ole-macro-autoexec",
+                    Category::Behavior,
+                    15,
+                    format!(
+                        "macro auto-exec trigger {} @{} runs on open/close [T1204.002]",
+                        name, at
+                    ),
+                ));
+            }
+        }
+    }
 }
 
 pub fn count_strings(data: &[u8]) -> usize {
@@ -1544,6 +1730,132 @@ mod tests {
             "{}",
             v.to_json()
         );
+    }
+    #[test]
+    fn pdf_benign_and_weak_signals_clean_leaning() {
+        // Synthetic fixtures only; no real sample or script body.
+        let plain = scan_bytes(
+            "report.pdf",
+            b"%PDF-1.7\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n%%EOF\n",
+        );
+        assert_eq!(plain.format, "pdf");
+        assert_eq!(plain.score(), 0, "{}", plain.to_json());
+        // Form JavaScript alone and an attachment alone are legitimate.
+        let form = scan_bytes(
+            "form.pdf",
+            b"%PDF-1.7\n<</Type/Catalog/AcroForm<</Fields[]>>/S/JavaScript/JS(app.alert)>>\n",
+        );
+        assert!(form.score() < 20, "{}", form.to_json());
+        assert!(form.findings.iter().any(|f| f.id == "document.pdf-js"));
+        // /JSON and /Aardvark are not /JS and /AA.
+        let names = scan_bytes("x.pdf", b"%PDF-1.7\n<</JSON 1/Aardvark 2>>\n");
+        assert_eq!(names.score(), 0, "{}", names.to_json());
+    }
+    #[test]
+    fn pdf_auto_js_and_launch_suspicious() {
+        let v = scan_bytes(
+            "invoice.pdf",
+            b"%PDF-1.7\n<</Type/Catalog/OpenAction 3 0 R>>\n3 0 obj<</S/JavaScript/JS(x)>>endobj\n",
+        );
+        assert!(
+            v.findings.iter().any(|f| f.id == "document.pdf-auto-js"),
+            "{}",
+            v.to_json()
+        );
+        assert!(v.score() >= 20, "{}", v.to_json());
+        // Hex-escaped name objects are the same names to a reader.
+        let esc = scan_bytes(
+            "invoice.pdf",
+            b"%PDF-1.7\n<</Open#41ction 3 0 R/S/Java#53cript>>\n",
+        );
+        assert!(
+            esc.findings.iter().any(|f| f.id == "document.pdf-auto-js"),
+            "{}",
+            esc.to_json()
+        );
+        // /Launch + embedded attachment stacks past suspicious.
+        let launch = scan_bytes(
+            "doc.pdf",
+            b"%PDF-1.7\n<</S/Launch/F(x)/EmbeddedFiles<</Names[]>>>>\n",
+        );
+        assert!(
+            launch
+                .findings
+                .iter()
+                .any(|f| f.id == "document.pdf-launch")
+                && launch
+                    .findings
+                    .iter()
+                    .any(|f| f.id == "document.pdf-embedded-file"),
+            "{}",
+            launch.to_json()
+        );
+        assert!(launch.score() >= 20, "{}", launch.to_json());
+        // Document wearing an image name is a context finding.
+        let renamed = scan_bytes("photo.jpg", b"%PDF-1.7\n<</Type/Catalog>>\n");
+        assert_eq!(renamed.format, "pdf");
+        assert!(
+            renamed
+                .findings
+                .iter()
+                .any(|f| f.id == "context.magic-mismatch"),
+            "{}",
+            renamed.to_json()
+        );
+    }
+    #[test]
+    fn ole_macro_autoexec_suspicious_plain_ole_clean() {
+        let magic = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+        let utf16 = |s: &str| -> Vec<u8> { s.bytes().flat_map(|b| [b, 0]).collect() };
+        // Plain OLE (no macro storage): format named, no points.
+        let mut plain = magic.to_vec();
+        plain.extend_from_slice(&[0u8; 512]);
+        plain.extend_from_slice(b"WordDocument");
+        let v = scan_bytes("memo.doc", &plain);
+        assert_eq!(v.format, "ole");
+        assert_eq!(v.score(), 0, "{}", v.to_json());
+        // Macro storage alone: noted, clean-leaning (legit macros exist).
+        let mut macro_only = magic.to_vec();
+        macro_only.extend_from_slice(&utf16("_VBA_PROJECT"));
+        let v = scan_bytes("budget.xls", &macro_only);
+        assert!(
+            v.findings.iter().any(|f| f.id == "document.ole-macro"),
+            "{}",
+            v.to_json()
+        );
+        assert!(v.score() < 20, "{}", v.to_json());
+        // Macro + auto-exec trigger name: suspicious.
+        let mut auto = macro_only.clone();
+        auto.extend_from_slice(&utf16("AutoOpen"));
+        let v = scan_bytes("budget.xls", &auto);
+        assert!(
+            v.findings
+                .iter()
+                .any(|f| f.id == "document.ole-macro-autoexec"),
+            "{}",
+            v.to_json()
+        );
+        assert!(v.score() >= 20, "{}", v.to_json());
+        // Trigger word as body text without macro storage: no finding.
+        let mut body = magic.to_vec();
+        body.extend_from_slice(b"notes about AutoOpen behaviour");
+        let v = scan_bytes("memo.doc", &body);
+        assert_eq!(v.score(), 0, "{}", v.to_json());
+    }
+    #[test]
+    fn document_tokens_without_magic_score_nothing() {
+        // Docs/source mentioning the vocabulary (this file included in
+        // spirit) must not flag: magic gates the whole detector.
+        let v = scan_bytes(
+            "notes.txt",
+            b"PDF /OpenAction /JavaScript /Launch and OLE AutoOpen _VBA_PROJECT\n",
+        );
+        assert!(
+            !v.findings.iter().any(|f| f.id.starts_with("document.")),
+            "{}",
+            v.to_json()
+        );
+        assert_eq!(v.score(), 0, "{}", v.to_json());
     }
     #[test]
     fn own_binary_not_malicious() {

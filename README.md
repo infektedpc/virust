@@ -29,7 +29,10 @@ same corpus, archive recursion + appended-zip tail sniff included,
 also 0 verdicts ≥20 in 15.9 s; re-verified again 2026-12-29 after
 the zip symlink/hidden-local-member round, Advanced tier: still
 0/3,397 ≥20 and 0/3,397 ≥45, FP GATE PASS; real LibreOffice zips +
-pip/setuptools wheels also produced no new-shape findings).
+pip/setuptools wheels also produced no new-shape findings;
+re-verified 2026-12-30 after the document active-content round,
+Advanced tier: still 0/3,397 ≥20 and 0/3,397 ≥45, FP GATE PASS,
+self-scan unchanged at 28, advanced release binary 1,076,024 bytes).
 Calibration that got there: pipe-sh
 family counted once, weak vocabulary halved in large string-rich
 binaries (gh 24→13, node 28→14), ELF library exports not scored as
@@ -44,7 +47,7 @@ strings; pattern table itself is XOR-encoded).
 Daemon idle (advanced, measured): 2,988 kB RSS, 0 CPU ticks in first
 second of a watch window.
 
-Tests: mini 18, full 25, advanced 56, clippy clean all tiers.
+Tests: mini 22, full 29, advanced 60, clippy clean all tiers.
 YARA feature compile+CLI proven (rule match scores 20); its unit test
 exists behind the feature but debug-building yara-x deps was not run.
 
@@ -97,7 +100,14 @@ External rules (full+), data-only, TOML-like subset:
   each alone scores 0, combination 40 within 64KiB / 15 scattered,
   pairs 10-12 in proximity only — sudo/libsystemd scattered
   vocabulary calibrated out, FP gate back to 0/3,397 ≥20;
-  synthetic fixture only, no real sample), EICAR test string.
+  synthetic fixture only, no real sample), document active
+  content gated on magic (PDF: auto-action+JavaScript 20, /Launch
+  15, embedded file 6, form-JS alone 6, `#XX` hex-escaped name
+  objects decoded so `/Open#41ction` cannot evade; legacy OLE
+  Office: VBA macro storage 10, + auto-exec trigger name
+  AutoOpen/Document_Open/… 15; trigger words in body text and
+  tokens in non-document files score 0; pdf/ole wearing an
+  image/text extension is a magic mismatch), EICAR test string.
 - **Full**: + /proc snapshot (deleted/memfd exe, exe in /tmp|/dev/shm,
   masquerade, odd parentage, RWX/anon-exec maps, LD_PRELOAD),
   telemetry sequence heuristics (LOLBin cmdlines, browser/office→shell→
@@ -152,6 +162,10 @@ External rules (full+), data-only, TOML-like subset:
   contributor per design), emulation, DER-entitlement decoding beyond
   key-name scan, PE resource directory tree walk (section-level scan
   only), Authenticode chain validation (unsigned noted, not scored).
+- Document scan is plain-token only: FlateDecode-compressed PDF
+  object streams are not inflated in the mini tier, and VBA source
+  is RLE-compressed in OLE streams (macro storage + trigger names
+  are what is seen). No findings ≠ inert document.
 - Heuristics miss: entropy dilution, renamed packer sections,
   import-by-hash, encrypted strings, signed malware, slow ransomware,
   high-jitter beaconing, LOLBin args split across lines/processes.
