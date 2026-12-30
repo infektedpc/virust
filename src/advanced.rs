@@ -589,6 +589,9 @@ struct ZipMember<'a> {
     comp: &'a [u8],
     crc: Option<u32>,
     uncomp_size: Option<u64>,
+    /// Unix mode from central-directory external attributes (only when
+    /// version-made-by says Unix); local headers carry no mode.
+    unix_mode: Option<u32>,
 }
 
 fn zip_member(
@@ -730,6 +733,50 @@ fn zip_member(
             }
         }
     }
+    // Unix symlink member: content is the link target, not a file.
+    // Extraction creates the link, and a later member can write through
+    // it — the classic zip-slip-by-symlink. Same check/scores as tar.
+    if let Some(mode) = m.unix_mode {
+        if mode & 0o170000 == 0o120000 {
+            let target = String::from_utf8_lossy(&bytes)
+                .trim_end_matches('\0')
+                .to_string();
+            if name_escapes(name) {
+                out.push(archive_finding(
+                    path,
+                    name,
+                    "archive.path-traversal-name",
+                    20,
+                    format!("member name escapes extraction dir: {}", name),
+                ));
+            }
+            if link_escapes(name, &target) {
+                out.push(archive_finding(
+                    path,
+                    name,
+                    "archive.link-traversal",
+                    15,
+                    format!(
+                        "symlink member {} links outside extraction dir: {}",
+                        name, target
+                    ),
+                ));
+            }
+            return true;
+        }
+        // Setuid/setgid regular member: extraction (as root, preserving
+        // modes) plants a privileged binary. Distro tarballs do this
+        // legitimately, so low score, evidence only.
+        if mode & 0o6000 != 0 && matches!(mode & 0o170000, 0 | 0o100000) {
+            out.push(archive_finding(
+                path,
+                name,
+                "archive.setuid-member",
+                10,
+                format!("member {} has setuid/setgid mode {:o}", name, mode),
+            ));
+        }
+    }
     member_verdict(path, name, &bytes, depth, out);
     true
 }
@@ -742,11 +789,14 @@ struct CentralEntry {
     uncomp_size: u64,
     crc: u32,
     local_offset: u64,
+    unix_mode: Option<u32>,
 }
 
 struct CentralDir {
     entries: Vec<CentralEntry>,
     declared: u64,
+    /// Absolute offset where the central directory starts in this file.
+    cd_start: usize,
     /// Bytes prepended before the zip proper (SFX stub/polyglot);
     /// directory offsets are relative to the zip start, not file start.
     shift: u64,
@@ -823,6 +873,7 @@ fn zip_central_directory(data: &[u8]) -> Option<CentralDir> {
     let cd_end = i
         .checked_add(usize::try_from(cd_size).ok()?)?
         .min(data.len());
+    let cd_start = i;
     let mut entries = Vec::new();
     while (entries.len() as u64) < total && i + 46 <= cd_end && &data[i..i + 4] == b"PK\x01\x02" {
         let flags = u16le(data, i + 8);
@@ -866,6 +917,14 @@ fn zip_central_directory(data: &[u8]) -> Option<CentralDir> {
                 j = body + len;
             }
         }
+        // External attributes hold a Unix mode in the high 16 bits,
+        // but only when version-made-by's OS byte says Unix (3);
+        // DOS/FAT attributes in the same field mean something else.
+        let unix_mode = if u16le(data, i + 4) >> 8 == 3 {
+            Some(u32le(data, i + 38) >> 16)
+        } else {
+            None
+        };
         entries.push(CentralEntry {
             name,
             method,
@@ -874,6 +933,7 @@ fn zip_central_directory(data: &[u8]) -> Option<CentralDir> {
             uncomp_size,
             crc,
             local_offset: local_offset.saturating_add(shift),
+            unix_mode,
         });
         i = next;
     }
@@ -883,6 +943,7 @@ fn zip_central_directory(data: &[u8]) -> Option<CentralDir> {
         Some(CentralDir {
             entries,
             declared: total,
+            cd_start,
             shift,
         })
     }
@@ -924,6 +985,10 @@ fn scan_zip(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
             ));
         }
         let mut seen: HashSet<&str> = HashSet::new();
+        // Byte ranges [local_offset, comp_end) already claimed, for
+        // overlap/alias detection below.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut stopped = false;
         for e in cd.entries.iter().take(MAX_MEMBERS) {
             if !seen.insert(e.name.as_str()) {
                 out.push(archive_finding(
@@ -998,6 +1063,24 @@ fn scan_zip(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
                     continue;
                 }
             };
+            // Overlapping/aliased member ranges (incl. data running
+            // into the central directory) are a parser-differential
+            // shape: different readers extract different bytes. Some
+            // dedup writers alias identical members legitimately, so
+            // low score. Still scanned either way.
+            if comp_end > cd.cd_start || ranges.iter().any(|&(s, en)| lo < en && s < comp_end) {
+                out.push(archive_finding(
+                    path,
+                    &e.name,
+                    "archive.overlapping-member",
+                    8,
+                    format!(
+                        "member {} byte range {}..{} overlaps another member or the central directory",
+                        e.name, lo, comp_end
+                    ),
+                ));
+            }
+            ranges.push((lo, comp_end));
             if !zip_member(
                 path,
                 ZipMember {
@@ -1007,12 +1090,103 @@ fn scan_zip(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
                     comp: &data[data_start..comp_end],
                     crc: Some(e.crc),
                     uncomp_size: Some(e.uncomp_size),
+                    unix_mode: e.unix_mode,
                 },
                 depth,
                 &mut total_out,
                 &mut out,
             ) {
+                stopped = true;
                 break;
+            }
+        }
+        // Hidden local members: walk the local headers sequentially
+        // from the zip start; a header whose offset no central entry
+        // claims is invisible to directory-listing tools but visible
+        // to local-walk extractors. Flag it and scan its contents.
+        // Any non-local-header bytes (signing block, extra-data
+        // record, descriptor misalignment) stop the walk silently —
+        // no finding, rather than guessing at gaps.
+        if !stopped {
+            let known: HashMap<u64, &CentralEntry> =
+                cd.entries.iter().map(|e| (e.local_offset, e)).collect();
+            // Data-descriptor length after a member with flag bit 3:
+            // optional signature + crc/comp/uncomp (8-byte sizes in
+            // ZIP64). Wrong guesses just stop the walk (see above).
+            let descriptor_len = |at: usize, flags: u16, zip64: bool| -> usize {
+                if flags & 0x8 == 0 {
+                    0
+                } else {
+                    let sig =
+                        usize::from(at + 4 <= data.len() && &data[at..at + 4] == b"PK\x07\x08") * 4;
+                    sig + if zip64 { 20 } else { 12 }
+                }
+            };
+            let mut pos = usize::try_from(cd.shift).unwrap_or(usize::MAX);
+            while pos + 30 <= cd.cd_start && &data[pos..pos + 4] == b"PK\x03\x04" {
+                let lname_len = u16le(data, pos + 26) as usize;
+                let lextra_len = u16le(data, pos + 28) as usize;
+                let data_start = pos + 30 + lname_len + lextra_len;
+                if data_start > cd.cd_start {
+                    break;
+                }
+                if let Some(e) = known.get(&(pos as u64)) {
+                    let comp_end = match usize::try_from(e.comp_size)
+                        .ok()
+                        .and_then(|s| data_start.checked_add(s))
+                    {
+                        Some(end) if end <= cd.cd_start => end,
+                        _ => break,
+                    };
+                    let zip64 = e.comp_size > 0xFFFF_FFFF || e.uncomp_size > 0xFFFF_FFFF;
+                    pos = comp_end + descriptor_len(comp_end, e.flags, zip64);
+                    continue;
+                }
+                let name =
+                    String::from_utf8_lossy(&data[pos + 30..pos + 30 + lname_len]).into_owned();
+                let flags = u16le(data, pos + 6);
+                let method = u16le(data, pos + 8);
+                let comp_size = u32le(data, pos + 18) as usize;
+                out.push(archive_finding(
+                    path,
+                    &name,
+                    "archive.hidden-local-member",
+                    12,
+                    format!(
+                        "local member {} at offset {} has no central-directory entry; directory listings hide it",
+                        name, pos
+                    ),
+                ));
+                if comp_size == 0 && flags & 0x8 != 0 {
+                    break; // size lives in a descriptor; cannot walk on
+                }
+                let comp_end = data_start.saturating_add(comp_size).min(data.len());
+                let (crc, uncomp) = if flags & 0x8 != 0 {
+                    (None, None)
+                } else {
+                    (
+                        Some(u32le(data, pos + 14)),
+                        Some(u32le(data, pos + 22) as u64),
+                    )
+                };
+                if !zip_member(
+                    path,
+                    ZipMember {
+                        name: &name,
+                        method,
+                        flags,
+                        comp: &data[data_start..comp_end],
+                        crc,
+                        uncomp_size: uncomp,
+                        unix_mode: None,
+                    },
+                    depth,
+                    &mut total_out,
+                    &mut out,
+                ) {
+                    break;
+                }
+                pos = comp_end + descriptor_len(comp_end, flags, false);
             }
         }
         return out;
@@ -1068,6 +1242,7 @@ fn scan_zip(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
                 comp: &data[data_start..comp_end],
                 crc,
                 uncomp_size: uncomp,
+                unix_mode: None,
             },
             depth,
             &mut total_out,
@@ -1183,6 +1358,7 @@ fn scan_tar(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut members = 0usize;
+    let mut seen_names: HashSet<String> = HashSet::new();
     let mut total_scanned: u64 = 0;
     // GNU longname/longlink ('L'/'K') and pax ('x') describe the NEXT entry.
     let (mut pend_name, mut pend_link, mut pend_size) =
@@ -1290,6 +1466,35 @@ fn scan_tar(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
                         }
                     }
                     _ => {
+                        // Duplicate regular member: extraction overwrites
+                        // the first copy with the second. Appended tars
+                        // do this legitimately, so low score (as zip).
+                        if matches!(typeflag, 0 | b'0' | b'7') && !seen_names.insert(name.clone()) {
+                            out.push(archive_finding(
+                                path,
+                                &name,
+                                "archive.duplicate-member",
+                                6,
+                                format!(
+                                    "member name {} appears more than once; extraction overwrites",
+                                    name
+                                ),
+                            ));
+                        }
+                        // Setuid/setgid regular member (mode field):
+                        // mode-preserving extraction as root plants a
+                        // privileged binary. Legit in distro tarballs,
+                        // so low score, evidence only.
+                        let mode = tar_octal(&hdr[100..108]).unwrap_or(0);
+                        if matches!(typeflag, 0 | b'0' | b'7') && mode & 0o6000 != 0 {
+                            out.push(archive_finding(
+                                path,
+                                &name,
+                                "archive.setuid-member",
+                                10,
+                                format!("member {} has setuid/setgid mode {:o}", name, mode),
+                            ));
+                        }
                         let scan_len = content.len().min(64 << 20);
                         if content.len() > 64 << 20 {
                             out.push(archive_finding(
@@ -1654,9 +1859,15 @@ mod tests {
     /// (reader checks it). No real samples, fixtures only.
     type ZipFixture<'a> = (&'a str, &'a str, u16, u16, &'a [u8], Option<u32>);
     fn build_zip(entries: &[ZipFixture]) -> Vec<u8> {
+        build_zip_modes(entries, &[])
+    }
+    /// modes[i] != 0: central entry i claims Unix made-by + that mode
+    /// in external attributes (symlink/setuid fixtures).
+    fn build_zip_modes(entries: &[ZipFixture], modes: &[u32]) -> Vec<u8> {
         let mut z = Vec::new();
         let mut central = Vec::new();
-        for (cname, lname, flags, method, payload, claimed) in entries {
+        for (idx, (cname, lname, flags, method, payload, claimed)) in entries.iter().enumerate() {
+            let mode = modes.get(idx).copied().unwrap_or(0);
             let local_offset = z.len() as u32;
             let comp = claimed.unwrap_or(payload.len() as u32);
             let descriptor = flags & 0x8 != 0;
@@ -1683,7 +1894,8 @@ mod tests {
                 z.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             }
             central.extend_from_slice(b"PK\x01\x02");
-            central.extend_from_slice(&[20, 0, 20, 0]); // made-by, needed
+            // made-by (OS byte 3 = Unix when a mode is given), needed
+            central.extend_from_slice(&[20, if mode != 0 { 3 } else { 0 }, 20, 0]);
             central.extend_from_slice(&flags.to_le_bytes());
             central.extend_from_slice(&method.to_le_bytes());
             central.extend_from_slice(&[0, 0, 0, 0]); // time, date
@@ -1692,7 +1904,7 @@ mod tests {
             central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
             central.extend_from_slice(&(cname.len() as u16).to_le_bytes());
             central.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]); // extra, comment, disk, int-attrs
-            central.extend_from_slice(&[0, 0, 0, 0]); // ext-attrs
+            central.extend_from_slice(&(mode << 16).to_le_bytes()); // ext-attrs
             central.extend_from_slice(&local_offset.to_le_bytes());
             central.extend_from_slice(cname.as_bytes());
         }
@@ -1858,6 +2070,113 @@ mod tests {
         let vs = scan_archive(Path::new("dup.zip"), &z, 0);
         assert_eq!(finding_ids(&vs), ["archive.duplicate-member"]);
     }
+    #[test]
+    fn zip_symlink_escape_flagged_benign_clean() {
+        // Unix symlink member: payload is the target. Escaping target
+        // is zip-slip-by-symlink; ordinary library link is clean.
+        let z = build_zip_modes(
+            &[("link", "link", 0, 0, b"../../etc/cron.d/evil", None)],
+            &[0o120777],
+        );
+        let vs = scan_archive(Path::new("link.zip"), &z, 0);
+        assert_eq!(finding_ids(&vs), ["archive.link-traversal"]);
+        assert_eq!(vs[0].score(), 15);
+        let z = build_zip_modes(
+            &[(
+                "lib/libfoo.so",
+                "lib/libfoo.so",
+                0,
+                0,
+                b"../libfoo.so.1",
+                None,
+            )],
+            &[0o120777],
+        );
+        let vs = scan_archive(Path::new("benign-link.zip"), &z, 0);
+        assert!(
+            vs.iter().all(|v| v.score() == 0),
+            "{:?}",
+            vs.iter().map(|v| v.to_json()).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn zip_setuid_member_flagged_plain_exec_clean() {
+        let z = build_zip_modes(
+            &[("helper", "helper", 0, 0, b"plain bytes\n", None)],
+            &[0o104755],
+        );
+        let vs = scan_archive(Path::new("suid.zip"), &z, 0);
+        assert_eq!(finding_ids(&vs), ["archive.setuid-member"]);
+        assert_eq!(vs[0].score(), 10);
+        let z = build_zip_modes(
+            &[("helper", "helper", 0, 0, b"plain bytes\n", None)],
+            &[0o100755],
+        );
+        let vs = scan_archive(Path::new("exec.zip"), &z, 0);
+        assert!(vs.iter().all(|v| v.score() == 0));
+    }
+    #[test]
+    fn zip_hidden_local_member_flagged_and_scanned() {
+        // Benign central directory, plus a local member inserted
+        // before it that no central entry claims (EOCD cd_offset
+        // patched for the insertion). Directory listings hide it;
+        // the hidden EICAR payload must still be scanned.
+        let mut z = build_zip(&[("readme.txt", "readme.txt", 0, 0, b"notes\n", None)]);
+        let cd_at = z.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let name = b"hidden.txt";
+        let mut local = Vec::new();
+        local.extend_from_slice(b"PK\x03\x04");
+        local.extend_from_slice(&20u16.to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes()); // flags
+        local.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        local.extend_from_slice(&[0, 0, 0, 0]);
+        local.extend_from_slice(&crc32(EICAR).to_le_bytes());
+        local.extend_from_slice(&(EICAR.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(EICAR.len() as u32).to_le_bytes());
+        local.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        local.extend_from_slice(&0u16.to_le_bytes());
+        local.extend_from_slice(name);
+        local.extend_from_slice(EICAR);
+        let shift = local.len() as u32;
+        z.splice(cd_at..cd_at, local);
+        let eocd = z.len() - 22;
+        let cd_off = u32le(&z, eocd + 16) + shift;
+        z[eocd + 16..eocd + 20].copy_from_slice(&cd_off.to_le_bytes());
+        let vs = scan_archive(Path::new("hidden.zip"), &z, 0);
+        assert!(
+            finding_ids(&vs).contains(&"archive.hidden-local-member"),
+            "{:?}",
+            finding_ids(&vs)
+        );
+        assert!(
+            vs.iter().any(|v| v.score() >= 70),
+            "{:?}",
+            vs.iter().map(|v| v.to_json()).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn zip_aliased_member_range_flagged() {
+        // Second central entry repointed at the first member's local
+        // header: ranges alias, readers disagree on the bytes.
+        let mut z = build_zip(&[
+            ("a.txt", "a.txt", 0, 0, b"one\n", None),
+            ("b.txt", "b.txt", 0, 0, b"two\n", None),
+        ]);
+        let first = z.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        let second = z[first + 4..]
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap()
+            + first
+            + 4;
+        z[second + 42..second + 46].copy_from_slice(&0u32.to_le_bytes());
+        let vs = scan_archive(Path::new("alias.zip"), &z, 0);
+        assert!(
+            finding_ids(&vs).contains(&"archive.overlapping-member"),
+            "{:?}",
+            finding_ids(&vs)
+        );
+    }
     fn gzip_member(payload: &[u8]) -> Vec<u8> {
         use std::io::Write;
         let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -1959,6 +2278,27 @@ mod tests {
             "{:?}",
             vs.iter().map(|v| v.to_json()).collect::<Vec<_>>()
         );
+    }
+    #[test]
+    fn tar_setuid_and_duplicate_member_flagged() {
+        // Patch mode field to 4755 and fix the header checksum.
+        let mut t = build_tar(&[("helper", b'0', "", b"plain bytes\n")]);
+        t[100..108].copy_from_slice(b"0004755\0");
+        t[148..156].copy_from_slice(b"        ");
+        let sum: u64 = t[..512].iter().map(|&b| b as u64).sum();
+        t[148..156].copy_from_slice(format!("{:06o}\0 ", sum).as_bytes());
+        let vs = scan_archive(Path::new("suid.tar"), &t, 0);
+        assert_eq!(finding_ids(&vs), ["archive.setuid-member"]);
+        assert_eq!(vs[0].score(), 10);
+        // Duplicate regular member overwrites on extraction (low);
+        // distinct names stay clean.
+        let t = build_tar(&[
+            ("same.txt", b'0', "", b"one\n"),
+            ("same.txt", b'0', "", b"two\n"),
+        ]);
+        let vs = scan_archive(Path::new("dup.tar"), &t, 0);
+        assert_eq!(finding_ids(&vs), ["archive.duplicate-member"]);
+        assert_eq!(vs[0].score(), 6);
     }
     #[test]
     fn ar_deb_shape_recurses_to_tar_gz() {

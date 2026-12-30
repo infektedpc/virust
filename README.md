@@ -11,11 +11,11 @@ never "virus found" on heuristics alone. GPL-3.0-or-later.
 |---|---|---|
 | mini | 754,392 | corpus below |
 | full | 825,736 | corpus below |
-| advanced | 1,062,032 | — |
+| advanced | 1,070,112 | — |
 | yara (opt-in) | 10,206,888 | YARA-X engine weight, measured |
 
 Mini and Full under 1 MB. YARA-X is an opt-in `yara` feature, NOT in
-the advanced preset: +9,144,856 bytes over advanced (yara binary
+the advanced preset: +9,136,776 bytes over advanced (yara binary
 not rebuilt this round; delta is arithmetic on the measured sizes) and ~9m10s release
 build in sandbox. That is the measured cost of a real rule engine;
 tiers stay lean by leaving it out unless asked.
@@ -26,7 +26,11 @@ Benign corpus FP gate (`scripts/fp-gate.sh`, fails on any ≥45 or
 0/3,397 ≥45, 16.9 s with --jobs 4 (re-verified 2026-12-29 after the archive
 round: still 0/3,397 ≥20 and 0/3,397 ≥45; Advanced tier over the
 same corpus, archive recursion + appended-zip tail sniff included,
-also 0 verdicts ≥20 in 15.9 s). Calibration that got there: pipe-sh
+also 0 verdicts ≥20 in 15.9 s; re-verified again 2026-12-29 after
+the zip symlink/hidden-local-member round, Advanced tier: still
+0/3,397 ≥20 and 0/3,397 ≥45, FP GATE PASS; real LibreOffice zips +
+pip/setuptools wheels also produced no new-shape findings).
+Calibration that got there: pipe-sh
 family counted once, weak vocabulary halved in large string-rich
 binaries (gh 24→13, node 28→14), ELF library exports not scored as
 imports (libc.so.6 32→clean), .gnu.hash entropy excluded, LOLBin
@@ -40,7 +44,7 @@ strings; pattern table itself is XOR-encoded).
 Daemon idle (advanced, measured): 2,988 kB RSS, 0 CPU ticks in first
 second of a watch window.
 
-Tests: mini 18, full 25, advanced 51, clippy clean all tiers.
+Tests: mini 18, full 25, advanced 56, clippy clean all tiers.
 YARA feature compile+CLI proven (rule match scores 20); its unit test
 exists behind the feature but debug-building yara-x deps was not run.
 
@@ -110,11 +114,15 @@ External rules (full+), data-only, TOML-like subset:
   container extensions case-insensitive, appended-zip tail sniff
   (SFX/polyglot exe still recursed, stub shift applied). Zip via
   central directory incl. data-descriptor + ZIP64 members, local-walk
-  fallback, CRC + uncompressed-size verification, duplicate-member
-  finding; tar ustar prefix + GNU longname/longlink + pax path/link/
+  fallback, CRC + uncompressed-size verification, duplicate-member,
+  hidden-local-member (local header no central entry claims: flagged
+  and scanned), overlapping/aliased member ranges, Unix symlink
+  extraction-escape (zip-slip-by-symlink) and setuid/setgid member
+  findings; tar ustar prefix + GNU longname/longlink + pax path/link/
   size overrides + base-256 sizes + header checksum, symlink/hardlink
-  extraction-escape and device-node findings (ordinary ../ library
-  symlinks clean); multi-member gzip; ar (.a/.deb, recursing into
+  extraction-escape, device-node, duplicate-member and
+  setuid/setgid findings (ordinary ../ library symlinks clean);
+  multi-member gzip; ar (.a/.deb, recursing into
   data.tar.gz). Encrypted/unsupported-method/corrupt/truncated/
   name-mismatch members and whole unsupported containers (bzip2/xz/
   zstd/7z/rar) are low scored findings, not silent skips. capa-lite
@@ -131,7 +139,11 @@ External rules (full+), data-only, TOML-like subset:
 - Zip reader: central directory (data-descriptor + ZIP64 honoured,
   prepended-stub shift applied), local-header walk fallback when no
   usable directory (a descriptor member there stops the walk and is
-  flagged). No bzip2/lzma zip-member decoding, no bzip2/xz/zstd/7z/rar
+  flagged). Symlink/setuid checks need the central directory's Unix
+  mode, so local-walk-only zips don't get them; the hidden-member
+  walk stops silently at any non-local-header bytes (signing block,
+  extra-data record) rather than guessing at gaps. No bzip2/lzma
+  zip-member decoding, no bzip2/xz/zstd/7z/rar
   container recursion; unscannable shapes score low, see above.
   Archive recursion reads the whole file up to --max-size-mb (default
   256 MiB) and is skipped, with a note, above it.
