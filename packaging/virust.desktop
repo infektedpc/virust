@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Virust
+GenericName=Heuristic Security Scanner
+Comment=Report-only heuristic scanner: suspicious + evidence, never deletes or quarantines
+Exec=virust scan %F
+TryExec=virust
+Icon=virust
+Terminal=true
+Categories=Utility;Security;
+Keywords=security;scanner;antivirus;heuristic;malware;
+StartupNotify=false
