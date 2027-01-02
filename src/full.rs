@@ -1,5 +1,9 @@
 //! Tier 2 (Full): /proc snapshot, persistence audit, network snapshot,
 //! external data-only rules, parallel directory scan. Hand-read /proc, std only.
+//!
+//! Every entry point returns the shared `Verdict` type from the crate root,
+//! so the CLI (`virust procs`, `virust audit`, `virust scan --jobs`) renders
+//! Full findings through the same text/JSON path as Mini file scans.
 
 use crate::{Category, ExtRule, Finding, Verdict};
 use std::path::{Path, PathBuf};
@@ -63,6 +67,8 @@ pub struct ProcInfo {
     pub cmdline: String,
 }
 
+/// Snapshot running processes from local /proc (pid, exe, cmdline,
+/// parentage); local read only, nothing is uploaded.
 pub fn read_procs() -> Vec<ProcInfo> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
@@ -108,7 +114,7 @@ pub fn read_procs() -> Vec<ProcInfo> {
     out
 }
 
-/// Telemetry sequence heuristics (Angel round): judge process *behavior*
+/// Telemetry sequence heuristics: judge process *behavior*
 /// from cmdline + ancestry, not just file bytes. Privacy: everything is
 /// read from local /proc, scored locally, printed locally. No telemetry
 /// leaves the box, nothing is uploaded, no history is stored.
@@ -241,6 +247,8 @@ pub fn sequence_findings(
     out
 }
 
+/// Score the /proc snapshot for deleted/memfd executables, RWX mappings,
+/// masquerading, and odd parentage; backs `virust procs`.
 pub fn scan_procs() -> Vec<Verdict> {
     let procs = read_procs();
     let by_pid: std::collections::HashMap<u32, &ProcInfo> =
@@ -509,6 +517,7 @@ pub fn audit_persistence() -> Vec<Verdict> {
     out
 }
 
+/// Bounded recursive file collection for the persistence audit.
 fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth == 0 {
         return;
@@ -615,6 +624,7 @@ pub fn scan_paths_parallel(
     })
 }
 
+/// Recursively collect every file under a path for parallel scanning.
 pub fn collect_all(p: &Path, out: &mut Vec<PathBuf>) {
     let Ok(md) = std::fs::symlink_metadata(p) else {
         return;

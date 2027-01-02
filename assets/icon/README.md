@@ -1,7 +1,7 @@
 # Virust icon
 
-Joel-picked rendition 1, 2026-12-30: cyan crystal padlock, red heart,
-dark winged shield. Erin/Angel sign-off pending.
+Selected rendition 1: cyan crystal padlock, red heart,
+dark winged shield.
 
 - `virust-source.webp` — picked source, 1600×1600.
 - `virust.png` — 512×512.

@@ -1,11 +1,23 @@
 //! Explainable heuristic scoring. Every point is a Finding with evidence.
-//! Report-only: this library never deletes, quarantines, or executes samples.
+//! Report-only: this library never deletes, quarantines, or executes samples,
+//! and never contacts a network service.
+//!
+//! Architecture: this module is the Mini tier (file/document/executable
+//! heuristics) and owns the shared types every tier returns — [`Category`],
+//! [`Finding`], and [`Verdict`]. `full` (feature `full`) adds process,
+//! persistence, and network snapshots; `advanced` (feature `advanced`) adds
+//! watch/canary/beacon checks and bounded archive recursion; `dock_signal`
+//! carries the attention state a dock UI renders. There is no GUI in this
+//! crate: the binary in `main.rs` is the user interface, rendering each
+//! [`Verdict`] as text or JSON (`--json`) and mapping its band to the
+//! process exit code, while a dock reads only the `dock_signal` state file.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 #[cfg(feature = "advanced")]
 pub mod advanced;
+pub mod dock_signal;
 #[cfg(feature = "full")]
 pub mod full;
 
@@ -26,6 +38,8 @@ pub enum Category {
     Test,
 }
 impl Category {
+    /// Maximum points this category may contribute to a verdict score, so one
+    /// signal family cannot dominate the total.
     pub fn cap(self) -> u32 {
         match self {
             Category::Entropy | Category::Packer | Category::Persistence => 25,
@@ -40,6 +54,7 @@ impl Category {
             Category::Test => 100,
         }
     }
+    /// Stable lowercase category label used in text and JSON reports.
     pub fn name(self) -> &'static str {
         match self {
             Category::Entropy => "entropy",
@@ -67,6 +82,8 @@ pub struct Finding {
     pub evidence: String,
 }
 impl Finding {
+    /// Build a finding: stable id, scoring category, points, and human-readable
+    /// evidence for the report.
     pub fn new(
         id: &'static str,
         category: Category,
@@ -91,16 +108,24 @@ pub struct Verdict {
     pub errors: Vec<String>,
 }
 impl Verdict {
+    /// Total score 0..=100: per-category points summed with saturation, capped
+    /// per category, then capped overall.
     pub fn score(&self) -> u32 {
         let mut by: BTreeMap<Category, u32> = BTreeMap::new();
         for f in &self.findings {
-            *by.entry(f.category).or_default() += f.points;
+            // Saturating: points are caller-supplied (external
+            // rules), and a wrapped/panicking sum would break
+            // the capped-score contract instead of hitting cap.
+            let slot = by.entry(f.category).or_default();
+            *slot = slot.saturating_add(f.points);
         }
         by.iter()
             .map(|(c, p)| (*p).min(c.cap()))
             .sum::<u32>()
             .min(100)
     }
+    /// Score band label shown in reports and mapped to the CLI exit code
+    /// (clean-leaning / suspicious / likely-malicious / malicious-leaning).
     pub fn band(&self) -> &'static str {
         match self.score() {
             0..=19 => "clean-leaning",
@@ -109,6 +134,8 @@ impl Verdict {
             _ => "malicious-leaning",
         }
     }
+    /// Serialize the verdict for `--json` output and other machine consumers;
+    /// findings are sorted by points, highest first.
     pub fn to_json(&self) -> String {
         let mut s = String::new();
         s.push_str(&format!(
@@ -145,6 +172,8 @@ impl Verdict {
     }
 }
 
+/// Quote and escape a string as a JSON string literal (no external
+/// serializer dependency).
 pub fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -163,6 +192,8 @@ pub fn json_str(s: &str) -> String {
     out
 }
 
+/// Shannon entropy in bits per byte (0.0..=8.0); high values suggest
+/// packing, compression, or encryption.
 pub fn entropy(data: &[u8]) -> f64 {
     if data.is_empty() {
         return 0.0;
@@ -183,6 +214,8 @@ pub fn entropy(data: &[u8]) -> f64 {
 }
 
 const EICAR_XOR: &[u8] = b"\x1f\x13\x19\x1b\x08\x77\x09\x0e\x1b\x14\x1e\x1b\x08\x1e\x77\x1b\x14\x0e\x13\x0c\x13\x08\x0f\x09\x77\x0e\x1f\x09\x0e\x77\x1c\x13\x16\x1f";
+/// Try single-byte XOR keys and return the most printable decoding, for
+/// spotting obfuscated strings; empty if none looks like text.
 pub fn xor_decode(b: &[u8]) -> Vec<u8> {
     b.iter().map(|c| c ^ 0x5A).collect()
 }
@@ -217,6 +250,8 @@ const PACKER_SECTIONS: &[&str] = &[
     ".adata", ".nsp0", ".nsp1", ".petite", ".yP", ".boom",
 ];
 
+/// Lowercased file extension without the dot, or empty when the path has
+/// none.
 fn ext_of(path: &str) -> String {
     Path::new(path)
         .extension()
@@ -224,6 +259,8 @@ fn ext_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Scan in-memory bytes under a display path and return the verdict; the
+/// core entry point behind `scan_file` and archive-member scans.
 pub fn scan_bytes(path: &str, data: &[u8]) -> Verdict {
     scan_bytes_with_rules(path, data, &[])
 }
@@ -235,6 +272,8 @@ pub struct ExtRule {
     pub pattern: String,
 }
 
+/// As `scan_bytes`, plus caller-supplied external rules; used by the CLI
+/// `--rules` option.
 pub fn scan_bytes_with_rules(path: &str, data: &[u8], rules: &[ExtRule]) -> Verdict {
     let mut v = Verdict {
         path: path.to_string(),
@@ -724,12 +763,54 @@ fn pdf_name_at(norm: &[u8], name: &[u8]) -> Option<usize> {
     None
 }
 
+/// Find a needle stored as ASCII or UTF-16LE, returning its byte offset as
+/// evidence location.
 fn contains_ascii_or_utf16le(data: &[u8], needle: &str) -> Option<usize> {
     if let Some(p) = memchr::memmem::find(data, needle.as_bytes()) {
         return Some(p);
     }
     let wide: Vec<u8> = needle.bytes().flat_map(|b| [b, 0]).collect();
     memchr::memmem::find(data, &wide)
+}
+
+/// Case-insensitive variant (ASCII + UTF-16LE), earliest offset.
+/// VBA identifiers are case-insensitive, so a stored `autoopen` /
+/// `_vba_project` is the same trigger/storage as the canonical
+/// spelling; exact-case matching was a trivial evasion. Candidates
+/// come from memchr on the first byte (both cases), so this stays
+/// a fast scan rather than a lowercased copy of the whole file.
+/// Only used for specific names (strong macro markers, triggers
+/// gated on them) — generic prose words keep exact-case matching
+/// in `scan_document` so body text does not widen into findings.
+fn contains_ascii_or_utf16le_ci(data: &[u8], needle: &str) -> Option<usize> {
+    let nb = needle.as_bytes();
+    if nb.is_empty() || data.len() < nb.len() {
+        return None;
+    }
+    let (lo, hi) = (nb[0].to_ascii_lowercase(), nb[0].to_ascii_uppercase());
+    let mut best: Option<usize> = None;
+    // ASCII form.
+    for pos in memchr::memchr2_iter(lo, hi, data) {
+        if pos + nb.len() <= data.len() && data[pos..pos + nb.len()].eq_ignore_ascii_case(nb) {
+            best = Some(pos);
+            break; // memchr yields ascending offsets: first hit is earliest
+        }
+    }
+    // UTF-16LE form: needle bytes interleaved with zero high bytes.
+    if data.len() >= nb.len() * 2 {
+        for pos in memchr::memchr2_iter(lo, hi, data) {
+            if pos + nb.len() * 2 > data.len() {
+                break;
+            }
+            if nb.iter().enumerate().all(|(i, &b)| {
+                data[pos + 2 * i].eq_ignore_ascii_case(&b) && data[pos + 2 * i + 1] == 0
+            }) {
+                best = Some(best.map_or(pos, |b| b.min(pos)));
+                break;
+            }
+        }
+    }
+    best
 }
 
 /// Active-content heuristics for documents, gated on document magic so
@@ -802,10 +883,15 @@ fn scan_document(v: &mut Verdict, data: &[u8]) {
     const OLE_MAGIC: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
     if v.format == "data" && data.starts_with(OLE_MAGIC) {
         v.format = "ole".into();
-        let macro_at = ["_VBA_PROJECT", "Macros", "ThisDocument", "ThisWorkbook"]
+        // Strong storage names are specific enough for case-insensitive
+        // matching (VBA is case-insensitive); the generic word "Macros"
+        // stays exact-case so lowercase body prose earns nothing.
+        let strong_at = ["_VBA_PROJECT", "ThisDocument", "ThisWorkbook"]
             .iter()
-            .filter_map(|m| contains_ascii_or_utf16le(data, m).map(|p| (*m, p)))
+            .filter_map(|m| contains_ascii_or_utf16le_ci(data, m).map(|p| (*m, p)))
             .min_by_key(|(_, p)| *p);
+        let macro_at =
+            strong_at.or_else(|| contains_ascii_or_utf16le(data, "Macros").map(|p| ("Macros", p)));
         if let Some((marker, at)) = macro_at {
             v.findings.push(Finding::new(
                 "document.ole-macro",
@@ -817,7 +903,20 @@ fn scan_document(v: &mut Verdict, data: &[u8]) {
                 ),
             ));
             // Trigger names only score with macro storage present: the
-            // same words in document body text are just text.
+            // same words in document body text are just text. With a
+            // strong storage marker present the trigger match is
+            // case-insensitive (VBA identifiers are; `autoopen` runs
+            // just the same). With only the generic "Macros" word —
+            // which body prose can produce — exact-case only, so a
+            // chapter discussing "Macros" and "autoopen" stays noted,
+            // not suspicious.
+            let find_trigger = |t: &str| {
+                if strong_at.is_some() {
+                    contains_ascii_or_utf16le_ci(data, t)
+                } else {
+                    contains_ascii_or_utf16le(data, t)
+                }
+            };
             let trigger = [
                 "AutoOpen",
                 "AutoExec",
@@ -829,7 +928,7 @@ fn scan_document(v: &mut Verdict, data: &[u8]) {
                 "Workbook_Activate",
             ]
             .iter()
-            .filter_map(|t| contains_ascii_or_utf16le(data, t).map(|p| (*t, p)))
+            .filter_map(|t| find_trigger(t).map(|p| (*t, p)))
             .min_by_key(|(_, p)| *p);
             if let Some((name, at)) = trigger {
                 v.findings.push(Finding::new(
@@ -846,6 +945,8 @@ fn scan_document(v: &mut Verdict, data: &[u8]) {
     }
 }
 
+/// Count printable ASCII strings of at least four characters; a rough
+/// packed-vs-plain signal.
 pub fn count_strings(data: &[u8]) -> usize {
     let mut n = 0;
     let mut run = 0;
@@ -865,6 +966,8 @@ pub fn count_strings(data: &[u8]) -> usize {
     n
 }
 
+/// Add an entropy finding for one executable section when it looks packed
+/// or encrypted.
 fn section_entropy(v: &mut Verdict, name: &str, bytes: &[u8], executable: bool) {
     section_entropy_rel(v, name, bytes, executable, false)
 }
@@ -906,6 +1009,8 @@ fn section_entropy_rel(
     }
 }
 
+/// ELF-specific structural, section, and import heuristics; appends
+/// findings to the verdict.
 fn scan_elf(v: &mut Verdict, data: &[u8], elf: &goblin::elf::Elf, _ext: &str) {
     v.format = "elf".into();
     use goblin::elf::program_header::*;
@@ -1024,6 +1129,8 @@ fn scan_elf(v: &mut Verdict, data: &[u8], elf: &goblin::elf::Elf, _ext: &str) {
     }
 }
 
+/// PE-specific structural, section, and import heuristics; appends findings
+/// to the verdict.
 fn scan_pe(v: &mut Verdict, data: &[u8], pe: &goblin::pe::PE, _ext: &str) {
     v.format = "pe".into();
     let ts = pe.header.coff_header.time_date_stamp;
@@ -1190,6 +1297,8 @@ fn scan_pe(v: &mut Verdict, data: &[u8], pe: &goblin::pe::PE, _ext: &str) {
     import_combos(v, &imports);
 }
 
+/// Mach-O / fat-binary structural and import heuristics; appends findings
+/// to the verdict.
 fn scan_mach(v: &mut Verdict, data: &[u8], mach: &goblin::mach::Mach, _ext: &str) {
     match mach {
         goblin::mach::Mach::Binary(m) => {
@@ -1441,6 +1550,8 @@ pub fn import_combos(v: &mut Verdict, imports: &[String]) {
     }
 }
 
+/// Read (or head+tail sample, above `max_size`) and scan one file; read
+/// failures become an error verdict, never a panic.
 pub fn scan_file(path: &Path, max_size: u64, rules: &[ExtRule]) -> Verdict {
     match std::fs::metadata(path) {
         Ok(m) if m.len() > max_size => {
@@ -1466,6 +1577,8 @@ pub fn scan_file(path: &Path, max_size: u64, rules: &[ExtRule]) -> Verdict {
         Err(e) => err_verdict(path, e),
     }
 }
+/// Verdict carrying a read error, so the UI reports the failure instead of
+/// silently skipping the file.
 fn err_verdict(path: &Path, e: std::io::Error) -> Verdict {
     Verdict {
         path: path.to_string_lossy().into(),
@@ -1474,6 +1587,7 @@ fn err_verdict(path: &Path, e: std::io::Error) -> Verdict {
         ..Default::default()
     }
 }
+/// Read the head and tail halves of an oversized file within the byte cap.
 fn read_sample(path: &Path, cap: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
@@ -1509,6 +1623,21 @@ mod tests {
                 .push(Finding::new("x", Category::Packer, 20, "e"));
         }
         assert_eq!(v.score(), 25);
+    }
+    #[test]
+    fn score_saturates_instead_of_wrapping() {
+        // Absurd caller-supplied points must land on the caps,
+        // never wrap to a low score (release) or panic (debug).
+        let mut v = Verdict::default();
+        for _ in 0..3 {
+            v.findings
+                .push(Finding::new("x", Category::Packer, u32::MAX, "e"));
+        }
+        assert_eq!(v.score(), Category::Packer.cap());
+        v.findings
+            .push(Finding::new("y", Category::Test, u32::MAX, "e"));
+        assert_eq!(v.score(), 100);
+        assert_eq!(v.band(), "malicious-leaning");
     }
     #[test]
     fn eicar_detected() {

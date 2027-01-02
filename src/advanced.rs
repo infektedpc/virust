@@ -1,5 +1,12 @@
 //! Tier 3 (Advanced): thorough, not quick. Watch/canary/ransomware/beacon,
 //! bounded archive recursion, capa-lite capability naming.
+//!
+//! Entry points return the shared `Verdict` type from the crate root; the
+//! CLI (`virust watch`, `virust canary`, `virust beacon`, `virust daemon`,
+//! archive members during `virust scan`) renders them through the same
+//! text/JSON path as the other tiers, and the daemon additionally raises
+//! the dock attention signal. Report-only throughout: watched or archived
+//! content is read and scored, never executed, deleted, or quarantined.
 //! YARA-X is opt-in behind the `yara` feature (not in `advanced` preset;
 //! size measured in README). NOT here (honest absence, not stubs):
 //! eBPF/fanotify (root + nightly/bpf-linker), ML scorer
@@ -17,6 +24,9 @@ pub struct FileEvent {
     pub path: String,
     pub renamed_to: Option<String>,
 }
+/// Score a window of file events for ransomware shape (mass
+/// rename/extension change); pure and testable, backs `virust watch` and
+/// the daemon.
 pub fn ransomware_verdict(events: &[FileEvent], window: Duration) -> Verdict {
     let mut v = Verdict {
         path: "ransomware-watch".into(),
@@ -85,6 +95,8 @@ pub fn ransomware_verdict(events: &[FileEvent], window: Duration) -> Verdict {
     }
     v
 }
+/// Lowercased extension of a path or archive-member name, or empty when
+/// there is none.
 fn ext(p: &str) -> String {
     Path::new(p)
         .extension()
@@ -149,6 +161,8 @@ pub fn plant_canaries(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     }
     Ok(out)
 }
+/// Re-check planted canary files and report any that were modified,
+/// renamed, or removed; backs `virust canary check`.
 pub fn check_canaries(paths: &[PathBuf]) -> Verdict {
     let mut v = Verdict {
         path: "canary".into(),
@@ -203,6 +217,7 @@ pub fn watch_dir(dir: &Path, dur: Duration) -> Verdict {
         v.errors.push(format!("watch failed: {}", e));
         return v;
     }
+    /// Record the current file set under a directory for watch diffing.
     fn snapshot(dir: &Path, out: &mut HashSet<String>) {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
@@ -481,19 +496,46 @@ pub fn scan_archive(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
     out
 }
 
+/// Windows-normalised component class: Win32 strips trailing
+/// spaces and dots per component, so `.. `, `...` and `.. .`
+/// all resolve as `..` on extraction there while a lexical
+/// POSIX check sees an ordinary name (probe-confirmed miss:
+/// `.. /evil.exe` scored clean). All-dots (len >= 2) after
+/// trimming trailing spaces/dots-mix counts as parent; a single
+/// dot / empty is current-dir.
+fn comp_is_parent(comp: &str) -> bool {
+    // `..`, `.. `, `...`, `.. .`: starts with a dot, then only
+    // dots/spaces, at least two dots total. `foo..`/`..foo`/
+    // ` ..` (leading space is literal) stay ordinary names.
+    comp.starts_with('.')
+        && comp.chars().all(|c| c == '.' || c == ' ')
+        && comp.matches('.').count() >= 2
+}
+
+/// Absolute under either OS: `/...`, UNC (covered by `/`), or a
+/// Windows drive prefix — including drive-*relative* `C:evil.exe`,
+/// which resolves against that drive's cwd, not the extraction
+/// dir (probe-confirmed miss).
+fn is_absolute(n: &str) -> bool {
+    n.starts_with('/')
+        || (n.len() > 1
+            && n.as_bytes()[0].is_ascii_alphabetic()
+            && n.as_bytes()[1] == b':')
+}
+
 /// Lexical extraction-escape check: absolute (incl. Windows drive) or
 /// `..` climbing above the extraction root. `a/../b` and `foo..bar`
 /// stay inside and score nothing.
 fn name_escapes(name: &str) -> bool {
     let n = name.replace('\\', "/");
-    if n.starts_with('/') || (n.len() > 2 && n.as_bytes()[1] == b':' && n.as_bytes()[2] == b'/') {
+    if is_absolute(&n) {
         return true;
     }
     let mut depth = 0i64;
     for comp in n.split('/') {
         match comp {
             "" | "." => {}
-            ".." => {
+            c if comp_is_parent(c) => {
                 depth -= 1;
                 if depth < 0 {
                     return true;
@@ -510,7 +552,7 @@ fn name_escapes(name: &str) -> bool {
 /// symlink to `../../etc/passwd` or any absolute target escapes.
 fn link_escapes(member: &str, link: &str) -> bool {
     let l = link.replace('\\', "/");
-    if l.starts_with('/') || (l.len() > 2 && l.as_bytes()[1] == b':' && l.as_bytes()[2] == b'/') {
+    if is_absolute(&l) {
         return true;
     }
     let parent = member.replace('\\', "/");
@@ -525,7 +567,7 @@ fn link_escapes(member: &str, link: &str) -> bool {
     for comp in l.split('/') {
         match comp {
             "" | "." => {}
-            ".." => {
+            c if comp_is_parent(c) => {
                 depth -= 1;
                 if depth < 0 {
                     return true;
@@ -537,6 +579,8 @@ fn link_escapes(member: &str, link: &str) -> bool {
     false
 }
 
+/// Scan one archive member's bytes and append its verdict, recursing into
+/// nested archives within the depth bound.
 fn member_verdict(path: &Path, name: &str, bytes: &[u8], depth: usize, out: &mut Vec<Verdict>) {
     let label = format!("{}!{}", path.display(), name);
     // Zip-slip / absolute member names are themselves a finding.
@@ -563,6 +607,8 @@ fn member_verdict(path: &Path, name: &str, bytes: &[u8], depth: usize, out: &mut
     }
 }
 
+/// Build a verdict carrying a single archive-structure finding (escape,
+/// duplicate, tampering, unsupported member).
 fn archive_finding(
     path: &Path,
     name: &str,
@@ -594,6 +640,8 @@ struct ZipMember<'a> {
     unix_mode: Option<u32>,
 }
 
+/// Extract and scan one ZIP member under the size/depth bounds, flagging
+/// encrypted or unsupported members instead of treating them as clean.
 fn zip_member(
     path: &Path,
     m: ZipMember,
@@ -802,12 +850,15 @@ struct CentralDir {
     shift: u64,
 }
 
+/// Read a little-endian u16 at a byte offset; callers bounds-check first.
 fn u16le(d: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([d[i], d[i + 1]])
 }
+/// Read a little-endian u32 at a byte offset; callers bounds-check first.
 fn u32le(d: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]])
 }
+/// Read a little-endian u64 at a byte offset; callers bounds-check first.
 fn u64le(d: &[u8], i: usize) -> u64 {
     u64::from_le_bytes([
         d[i],
@@ -949,6 +1000,9 @@ fn zip_central_directory(data: &[u8]) -> Option<CentralDir> {
     }
 }
 
+/// Parse the ZIP central directory (with local-header cross-checks) and
+/// scan each member; structural tampering becomes findings, not clean
+/// results.
 fn scan_zip(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
     let mut out = Vec::new();
     let mut total_out: u64 = 0;
@@ -1255,6 +1309,8 @@ fn scan_zip(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
     out
 }
 
+/// Parse a tar header octal numeric field, tolerating spaces and NUL
+/// termination.
 fn tar_octal(field: &[u8]) -> Option<u64> {
     let s = String::from_utf8_lossy(field);
     let s = s.trim_matches(|c| c == '\0' || c == ' ');
@@ -1306,6 +1362,7 @@ fn tar_header_ok(hdr: &[u8]) -> bool {
     stored == unsigned || stored == signed as u64
 }
 
+/// Member size from a tar header, including base-256 encoding.
 fn tar_size(hdr: &[u8]) -> u64 {
     // GNU base-256: high bit set, big-endian magnitude in the rest.
     if hdr[124] & 0x80 != 0 {
@@ -1319,6 +1376,7 @@ fn tar_size(hdr: &[u8]) -> u64 {
     }
 }
 
+/// Decode a NUL-terminated tar header string field lossily.
 fn tar_str(field: &[u8]) -> String {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
     String::from_utf8_lossy(&field[..end]).into_owned()
@@ -1354,6 +1412,8 @@ fn pax_overrides(
     }
 }
 
+/// Walk tar members (ustar/GNU longname/pax overrides) and scan each,
+/// flagging link escapes, setuid members, and duplicates.
 fn scan_tar(path: &Path, data: &[u8], depth: usize) -> Vec<Verdict> {
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -2251,6 +2311,30 @@ mod tests {
             ("evil.txt", b'0', "", b"plain contents\n"),
         ]);
         let vs = scan_archive(Path::new("pax.tar"), &t, 0);
+        assert_eq!(finding_ids(&vs), ["archive.path-traversal-name"]);
+        assert_eq!(vs[0].score(), 20);
+    }
+    #[test]
+    fn windows_normalised_traversal_names() {
+        // Probe-confirmed misses: drive-relative and Win32
+        // trailing-dot/space `..` scored clean before.
+        for name in ["C:evil.exe", "c:..\\evil.exe", ".. /evil.exe",
+                     ".../evil.exe", ".. ./evil.exe", "a/../../evil.exe"] {
+            assert!(name_escapes(name), "{name}");
+        }
+        for name in ["a/../b.txt", "foo..bar.txt", "..foo/bar.txt",
+                     "dir.../file.txt", "a/..hidden/file.txt",
+                     "readme.txt", "./x.txt"] {
+            assert!(!name_escapes(name), "{name}");
+        }
+        // Same normalisation on link targets.
+        assert!(link_escapes("link", ".. /etc/passwd"));
+        assert!(link_escapes("link", "C:evil"));
+        assert!(!link_escapes("lib/libfoo.so", "../libfoo.so.1"));
+        // End-to-end through a zip member verdict.
+        let z = build_zip(&[(".. /evil.txt", ".. /evil.txt", 0, 0,
+                             b"plain contents\n", None)]);
+        let vs = scan_archive(Path::new("win.zip"), &z, 0);
         assert_eq!(finding_ids(&vs), ["archive.path-traversal-name"]);
         assert_eq!(vs[0].score(), 20);
     }

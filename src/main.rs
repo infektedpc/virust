@@ -1,11 +1,18 @@
 #![cfg_attr(not(feature = "advanced"), allow(unused_mut))]
 #![cfg_attr(not(feature = "full"), allow(unused_variables))]
+//! User interface: the `virust` command-line front end. This binary owns
+//! argument parsing, text/JSON rendering of `Verdict`s, exit codes, and the
+//! dock-signal commands; all scoring lives in the library tiers (`lib.rs`
+//! Mini, `full.rs`, `advanced.rs`) and dock state in `dock_signal.rs`, so a
+//! future GUI can reuse the same library and render the same verdicts.
 use std::path::PathBuf;
 use std::process::ExitCode;
 #[cfg(not(feature = "full"))]
 use virust::scan_file;
 use virust::{ExtRule, Verdict};
 
+/// Compiled-in feature tier name shown in the usage banner (mini / full /
+/// advanced).
 fn tier() -> &'static str {
     if cfg!(feature = "advanced") {
         "advanced"
@@ -16,6 +23,7 @@ fn tier() -> &'static str {
     }
 }
 
+/// Print command help, privacy note, and exit-code contract to stderr.
 fn usage() {
     eprintln!(
         "virust {} ({}) — heuristic scanner, report-only, suspicious + evidence",
@@ -42,10 +50,16 @@ fn usage() {
     eprintln!(
         "  virust yara <rules-file> <path...> [--json]  YARA-X rules you supply, scanned locally"
     );
+    eprintln!("  virust dock-signal status|ack|clear [--json]  dock attention: jiggle + plain red dot, no count");
+    eprintln!(
+        "  scan --dock-signal       raise dock attention on suspicious+ (daemon always does)"
+    );
     eprintln!("privacy: all telemetry is local /proc + local files, scored and printed locally; nothing leaves the box");
     eprintln!("exit: 0 clean-leaning, 1 suspicious, 2 likely-malicious+, 3 error");
 }
 
+/// Render verdicts as text or JSON at or above `min_score`; returns the
+/// worst-band exit code for the process.
 fn print_verdicts(vs: &[Verdict], json: bool, min_score: u32) -> u8 {
     let mut worst = 0u8;
     for v in vs {
@@ -81,6 +95,23 @@ fn print_verdicts(vs: &[Verdict], json: bool, min_score: u32) -> u8 {
     worst
 }
 
+/// Best-effort dock attention raise; a missing state dir or IO
+/// error never fails the scan itself.
+fn raise_dock_signal(verdicts: &[Verdict]) {
+    if let Some(path) = virust::dock_signal::default_signal_path() {
+        if let Err(e) = virust::dock_signal::raise_for_verdicts(
+            &path,
+            verdicts,
+            virust::dock_signal::now_unix(),
+        ) {
+            eprintln!("dock-signal: {}", e);
+        }
+    }
+}
+
+/// Parse arguments, dispatch the subcommand to the library tiers, render
+/// verdicts, and return the exit code. Report-only: no subcommand deletes,
+/// quarantines, executes, or uploads anything.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -134,7 +165,7 @@ fn main() -> ExitCode {
                     i += 2;
                     continue;
                 }
-                if args[i] == "--json" {
+                if args[i] == "--json" || args[i] == "--dock-signal" {
                     i += 1;
                     continue;
                 }
@@ -186,6 +217,9 @@ fn main() -> ExitCode {
                     }
                 }
                 verdicts.extend(extra);
+            }
+            if args.iter().any(|a| a == "--dock-signal") {
+                raise_dock_signal(&verdicts);
             }
             ExitCode::from(print_verdicts(&verdicts, json, min_score))
         }
@@ -288,6 +322,7 @@ fn main() -> ExitCode {
                 std::time::Duration::from_secs(window),
                 iterations,
                 |v| {
+                    raise_dock_signal(std::slice::from_ref(v));
                     worst = worst.max(print_verdicts(std::slice::from_ref(v), json, 0));
                 },
             );
@@ -327,6 +362,41 @@ fn main() -> ExitCode {
             }
             ExitCode::from(print_verdicts(&vs, json, 0))
         }
+        "dock-signal" => {
+            let Some(path) = virust::dock_signal::default_signal_path() else {
+                eprintln!("dock-signal: no state dir (set HOME, XDG_STATE_HOME, or VIRUST_DOCK_SIGNAL_FILE)");
+                return ExitCode::from(3);
+            };
+            let now = virust::dock_signal::now_unix();
+            let result = match args.get(1).map(String::as_str) {
+                Some("ack") => virust::dock_signal::acknowledge(&path, now).map(|_| ()),
+                Some("clear") => virust::dock_signal::clear(&path, now),
+                Some("status") | None => Ok(()),
+                _ => {
+                    usage();
+                    return ExitCode::from(3);
+                }
+            };
+            if let Err(e) = result {
+                eprintln!("dock-signal: {}", e);
+                return ExitCode::from(3);
+            }
+            let signal = virust::dock_signal::read_signal(&path).unwrap_or_default();
+            if json {
+                println!("{}", signal.to_json());
+            } else {
+                println!(
+                    "dock attention: {}{}",
+                    signal.state.as_str(),
+                    if signal.summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", signal.summary)
+                    }
+                );
+            }
+            ExitCode::SUCCESS
+        }
         other => {
             eprintln!("unknown command {:?} (tier {})", other, tier());
             usage();
@@ -336,6 +406,8 @@ fn main() -> ExitCode {
 }
 
 #[cfg(not(feature = "full"))]
+/// Recursively collect files under a path for `scan`; unreadable entries
+/// are skipped here and reported by the scan itself when named directly.
 fn collect(p: &std::path::Path, out: &mut Vec<PathBuf>) {
     let Ok(md) = std::fs::symlink_metadata(p) else {
         return;
